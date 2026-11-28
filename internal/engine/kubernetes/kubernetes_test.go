@@ -264,7 +264,8 @@ func TestStart(t *testing.T) {
 		for _, want := range []string{`"restartPolicy":"Never"`, `"terminationGracePeriodSeconds":60`, `"automountServiceAccountToken":false`,
 			`"imagePullSecrets":[{"name":"regcred"}]`, `"command":["cp","/usr/local/bin/ansibleforms-rte-runner","/.ansibleforms/ansibleforms-rte-runner"]`,
 			`"image":"my/runner:1"`, `"image":"rte:1"`, `"command":["/.ansibleforms/ansibleforms-rte-runner","job"]`, `"stdin":true`, `"stdinOnce":true`,
-			`{"name":"AF_JOB_LOGS","value":"off"}`, `{"name":"LOG_LEVEL","value":"debug"}`, `{"name":"ODD","value":""}`, `"readOnly":true`} {
+			`{"name":"AF_JOB_LOGS","value":"off"}`, `"runAsNonRoot":true`, `"runAsUser":1000`, `"seccompProfile":{"type":"RuntimeDefault"}`,
+			`"allowPrivilegeEscalation":false`, `"capabilities":{"drop":["ALL"]}`, `{"name":"LOG_LEVEL","value":"debug"}`, `{"name":"ODD","value":""}`, `"readOnly":true`} {
 			if !strings.Contains(string(raw), want) {
 				t.Errorf("%s: the pod has no %s: %s", protocol, want, raw)
 			}

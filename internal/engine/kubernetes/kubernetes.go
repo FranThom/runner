@@ -304,13 +304,21 @@ func (e *Engine) pod(spec engine.Spec) map[string]any {
 			"automountServiceAccountToken": false, "enableServiceLinks": false,
 			"imagePullSecrets": secrets,
 			"volumes":          []map[string]any{{"name": "agent", "emptyDir": map[string]any{}}},
+			// what the restricted Pod Security Standard asks : the images run as node (1000), a
+			// name the kubelet cannot check against runAsNonRoot, so the uid is given
+			"securityContext": map[string]any{
+				"runAsNonRoot": true, "runAsUser": JobUID, "runAsGroup": JobUID,
+				"seccompProfile": map[string]any{"type": "RuntimeDefault"},
+			},
 			"initContainers": []map[string]any{{
 				"name": "agent", "image": e.cfg.RunnerImage, "command": []string{"cp", ImageBinary, AgentPath}, "volumeMounts": agent,
+				"securityContext": containerSecurity,
 			}},
 			"containers": []map[string]any{{
 				"name": "job", "image": spec.Image, "command": []string{AgentPath, "job"}, "env": env,
 				"stdin": true, "stdinOnce": true, "tty": false,
-				"volumeMounts": []map[string]any{{"name": "agent", "mountPath": AgentDir, "readOnly": true}},
+				"volumeMounts":    []map[string]any{{"name": "agent", "mountPath": AgentDir, "readOnly": true}},
+				"securityContext": containerSecurity,
 			}},
 		},
 	}
@@ -344,6 +352,15 @@ type containerStatus struct {
 			Reason   string `json:"reason"`
 		} `json:"terminated"`
 	} `json:"state"`
+}
+
+// JobUID is the uid and gid a job's containers run as : the node user of the RTE images.
+const JobUID = 1000
+
+// containerSecurity is each container's part of the restricted Pod Security Standard.
+var containerSecurity = map[string]any{
+	"allowPrivilegeEscalation": false,
+	"capabilities":             map[string]any{"drop": []string{"ALL"}},
 }
 
 // stuck are the reasons a container waits that it does not get past by itself.

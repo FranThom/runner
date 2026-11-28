@@ -5,6 +5,10 @@ The changes made to the Runner between two releases wait under Unreleased and go
 
 ## Unreleased
 
+### Fixed
+
+- **Restricted namespaces:** the jobs' pods meet the restricted Pod Security Standard
+
 ## 7.8.0
 
 The RTE Runner of [AnsibleForms 7.8.0](https://github.com/ansibleforms/ansibleforms/releases/tag/7.8.0).

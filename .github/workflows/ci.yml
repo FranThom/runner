@@ -156,6 +156,8 @@ jobs:
           set -euo pipefail
           docker build -t af-ci/ansibleforms-rte-runner:ci .
           kind load docker-image af-ci/ansibleforms-rte-runner:ci --name af-runner
+          # the jobs' pods are let into a namespace that enforces the restricted Pod Security Standard
+          kubectl label namespace default pod-security.kubernetes.io/enforce=restricted pod-security.kubernetes.io/enforce-version=latest
           kubectl apply -f deploy/kubernetes-rbac.yaml
           kubectl create token af-runner --duration 1h > "$RUNNER_TEMP/token"
           kubectl config view --raw -o jsonpath='{.clusters[0].cluster.certificate-authority-data}' | base64 -d > "$RUNNER_TEMP/ca.crt"
