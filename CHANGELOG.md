@@ -8,6 +8,7 @@ The changes made to the Runner between two releases wait under Unreleased and go
 ### Added
 
 - **Host folders in the jobs:** `RTE_JOB_MOUNTS` mounts host folders into every job's container, on Docker and Podman
+- **An image per job:** a job runs in the image its form names, pulled with its registry's login; `RTE_IMAGES_ALLOWED` limits them
 
 ### Fixed
 

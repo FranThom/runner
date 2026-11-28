@@ -308,6 +308,76 @@ func PullSecrets() []string {
 	return names
 }
 
+// ImagesAllowed are the images a job may name to run in (RTE_IMAGES_ALLOWED): patterns separated
+// by commas, * standing for any text, slashes included (ghcr.io/myteam/*). None, the default: any
+// image the controller sends, as the controller is trusted with the playbooks themselves.
+//
+// Returns:
+//
+//	The patterns ; none by default.
+func ImagesAllowed() []string {
+	var patterns []string
+	for _, p := range strings.Split(os.Getenv("RTE_IMAGES_ALLOWED"), ",") {
+		if p = strings.TrimSpace(p); p != "" {
+			patterns = append(patterns, p)
+		}
+	}
+	return patterns
+}
+
+// ImageAllowed tells whether a job may run in an image it names: always without RTE_IMAGES_ALLOWED,
+// else when one of its patterns matches the whole reference.
+//
+// Args:
+//
+//	ref: the image's reference.
+//
+// Returns:
+//
+//	Whether it may.
+func ImageAllowed(ref string) bool {
+	patterns := ImagesAllowed()
+	if len(patterns) == 0 {
+		return true
+	}
+	for _, p := range patterns {
+		if globMatch(p, ref) {
+			return true
+		}
+	}
+	return false
+}
+
+// globMatch matches a whole text against a pattern where * stands for any text.
+//
+// Args:
+//
+//	pattern: the pattern.
+//	text: the text.
+//
+// Returns:
+//
+//	Whether it matches.
+func globMatch(pattern, text string) bool {
+	parts := strings.Split(pattern, "*")
+	if len(parts) == 1 {
+		return pattern == text
+	}
+	if !strings.HasPrefix(text, parts[0]) {
+		return false
+	}
+	text = text[len(parts[0]):]
+	last := parts[len(parts)-1]
+	for _, mid := range parts[1 : len(parts)-1] {
+		i := strings.Index(text, mid)
+		if i < 0 {
+			return false
+		}
+		text = text[i+len(mid):]
+	}
+	return strings.HasSuffix(text, last)
+}
+
 // EngineSocket is the engine's unix socket: RTE_ENGINE_SOCKET, else DOCKER_HOST (docker) or
 // CONTAINER_HOST (podman) when they name a unix socket, else the engine's usual one.
 //

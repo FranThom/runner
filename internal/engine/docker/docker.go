@@ -10,6 +10,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -106,9 +107,34 @@ func (a *apiError) Error() string { return fmt.Sprintf("%s (%d)", a.message, a.s
 //
 //	When the host cannot be reached, or refuses (an apiError).
 func (e *Engine) call(ctx context.Context, method, path string, body io.Reader, contentType string) (*http.Response, error) {
+	return e.callWith(ctx, method, path, body, contentType, nil)
+}
+
+// callWith calls the host's API as call does, with headers of its own (a pull's registry login).
+//
+// Args:
+//
+//	ctx: its context.
+//	method: the HTTP method.
+//	path: the path, after the API's version.
+//	body: what is sent ; nil for nothing.
+//	contentType: its type ; empty for none.
+//	header: the other headers ; nil for none.
+//
+// Returns:
+//
+//	The answer, its status a success.
+//
+// Errors:
+//
+//	When the host cannot be reached, or refuses.
+func (e *Engine) callWith(ctx context.Context, method, path string, body io.Reader, contentType string, header http.Header) (*http.Response, error) {
 	req, err := http.NewRequestWithContext(ctx, method, "http://engine"+apiVersion+path, body)
 	if err != nil {
 		return nil, err
+	}
+	for k, v := range header {
+		req.Header[k] = v
 	}
 	if contentType != "" {
 		req.Header.Set("Content-Type", contentType)
@@ -182,16 +208,23 @@ func notFound(err error) bool {
 //
 //	ctx: its context.
 //	image: the image.
+//	auth: the login of its registry, sent with the pull only ; nil for none.
 //
 // Errors:
 //
 //	When it cannot be pulled.
-func (e *Engine) pull(ctx context.Context, image string) error {
+func (e *Engine) pull(ctx context.Context, image string, auth *engine.Auth) error {
 	err := e.callJSON(ctx, http.MethodGet, "/images/"+image+"/json", nil, nil)
 	if !notFound(err) {
 		return err
 	}
-	res, err := e.call(ctx, http.MethodPost, "/images/create?fromImage="+url.QueryEscape(image), nil, "")
+	var header http.Header
+	if auth != nil {
+		// the engine's X-Registry-Auth: the login as JSON, base64url
+		raw, _ := json.Marshal(auth)
+		header = http.Header{"X-Registry-Auth": {base64.URLEncoding.EncodeToString(raw)}}
+	}
+	res, err := e.callWith(ctx, http.MethodPost, "/images/create?fromImage="+url.QueryEscape(image), nil, "", header)
 	if err != nil {
 		return err
 	}
@@ -241,7 +274,7 @@ func (e *Engine) agentTar() (*bytes.Buffer, error) {
 // container that cannot be started is removed.
 func (e *Engine) Start(ctx context.Context, spec engine.Spec, stdin io.Reader) (string, error) {
 	e.resolved.Do(func() { e.Binds = e.resolve(ctx, e.Binds) })
-	if err := e.pull(ctx, spec.Image); err != nil {
+	if err := e.pull(ctx, spec.Image, spec.Auth); err != nil {
 		return "", err
 	}
 	agent, err := e.agentTar()

@@ -17,7 +17,7 @@ func clear(t *testing.T) {
 	t.Helper()
 	for _, k := range []string{"RTE_SPOOL_PATH", "RTE_CACHE_PATH", "ANSIBLE_PATH", "INVENTORY_PATH", "REPO_PATH", "RTE_MODE", "PORT", "LISTEN_HOST",
 		"RTE_NAME", "RTE_TOKEN", "RTE_JOIN_TOKEN", "RTE_URL", "CONTROLLER_URL", "APP_URL", "CONTROLLER_TLS_VERIFY", "APP_TLS_VERIFY",
-		"HTTPS", "HTTPS_CERT", "HTTPS_KEY", "METRICS_TOKEN", "RTE_MAX_JOBS", "RTE_CACHE_MB", "RTE_FILES", "RTE_DRAIN_SECONDS", "RTE_ENGINE", "RTE_JOB_MOUNTS"} {
+		"HTTPS", "HTTPS_CERT", "HTTPS_KEY", "METRICS_TOKEN", "RTE_MAX_JOBS", "RTE_CACHE_MB", "RTE_FILES", "RTE_DRAIN_SECONDS", "RTE_ENGINE", "RTE_JOB_MOUNTS", "RTE_IMAGES_ALLOWED"} {
 		t.Setenv(k, "")
 	}
 }
@@ -318,5 +318,38 @@ func TestJobMounts(t *testing.T) {
 	t.Setenv("RTE_ENGINE", "docker")
 	if p := Problems(); len(p) != 0 {
 		t.Errorf("mounts on docker: %v", p)
+	}
+}
+
+// TestImagesAllowed checks the images a job may name: any without RTE_IMAGES_ALLOWED, else only the
+// ones a pattern matches whole, * standing for any text, slashes included.
+func TestImagesAllowed(t *testing.T) {
+	clear(t)
+	if ImagesAllowed() != nil || !ImageAllowed("docker.io/anything:1") {
+		t.Error("any image without RTE_IMAGES_ALLOWED")
+	}
+	t.Setenv("RTE_IMAGES_ALLOWED", " ghcr.io/ansibleforms/*, ,registry.example.com/team/*:7*, quay.io/exact:1 ")
+	if s := strings.Join(ImagesAllowed(), "|"); s != "ghcr.io/ansibleforms/*|registry.example.com/team/*:7*|quay.io/exact:1" {
+		t.Errorf("patterns %s", s)
+	}
+	for ref, want := range map[string]bool{
+		"ghcr.io/ansibleforms/ansibleforms-rte-full:7": true,
+		"ghcr.io/ansibleforms/deep/path:1":             true,
+		"ghcr.io/other/rte:7":                          false,
+		"registry.example.com/team/rte-netapp:7.9.0":   true,
+		"registry.example.com/team/rte-netapp:8.0.0":   false,
+		"registry.example.com/team/a/b:7":              true,
+		"quay.io/exact:1":                              true,
+		"quay.io/exact:12":                             false,
+		"evil.example.com/ghcr.io/ansibleforms/rte:7":  false,
+	} {
+		if got := ImageAllowed(ref); got != want {
+			t.Errorf("%s: %v", ref, got)
+		}
+	}
+	for pattern, text := range map[string]string{"a*b*c": "ac", "x*yy": "xy", "ab*b": "ab"} {
+		if globMatch(pattern, text) {
+			t.Errorf("%s matched %s", pattern, text)
+		}
 	}
 }

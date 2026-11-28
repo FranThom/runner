@@ -24,6 +24,7 @@ import (
 	"github.com/ansibleforms/runner/internal/engine"
 	"github.com/ansibleforms/runner/internal/files"
 	"github.com/ansibleforms/runner/internal/jobstream"
+	"github.com/ansibleforms/runner/internal/settings"
 	"github.com/ansibleforms/runner/internal/socket"
 )
 
@@ -187,6 +188,9 @@ func TestHello(t *testing.T) {
 	}
 	if hello["env"].(map[string]any)["maxJobs"] != 3.0 || hello["settings"].(map[string]any)["cacheMb"] != 1024.0 {
 		t.Errorf("settings %v env %v", hello["settings"], hello["env"])
+	}
+	if c := hello["capabilities"].([]any); len(c) != 1 || c[0] != JobImageCapability || hello["image"] != settings.Image() {
+		t.Errorf("capabilities %v image %v", hello["capabilities"], hello["image"])
 	}
 }
 
@@ -479,6 +483,8 @@ type fakeEngine struct {
 	listed     []engine.Found
 	listErr    error
 	script     func(c *container, w *jobstream.Writer)
+	// specs are the containers asked for, in order
+	specs []engine.Spec
 }
 
 // newEngine makes a fake engine.
@@ -506,6 +512,7 @@ func (e *fakeEngine) Start(_ context.Context, spec engine.Spec, stdin io.Reader)
 		return "", err
 	}
 	e.mu.Lock()
+	e.specs = append(e.specs, spec)
 	e.n++
 	id := fmt.Sprintf("c%d", e.n)
 	c := &container{logs: &lockedBuffer{}, state: engine.State{Running: true}, stopped: make(chan struct{}), header: h, folder: dir}
@@ -1048,5 +1055,76 @@ func TestResumeContainers(t *testing.T) {
 	r2.SetEngine(eng)
 	if err := r2.ResumeSpools(); err != nil {
 		t.Error(err)
+	}
+}
+
+// TestRunJobImage checks the image a job runs in: the one it names, else RTE_IMAGE ; the login of
+// its registry taken out of the secrets the job gets and pulled with ; an image RTE_IMAGES_ALLOWED
+// does not allow refused.
+func TestRunJobImage(t *testing.T) {
+	env(t)
+	t.Setenv("RTE_FILES", "local")
+	pbs := t.TempDir()
+	t.Setenv("ANSIBLE_PATH", pbs)
+	t.Setenv("INVENTORY_PATH", t.TempDir())
+	t.Setenv("RTE_IMAGE", "my/rte:1")
+	t.Setenv("RTE_IMAGES_ALLOWED", "registry.example.com/*, my/*")
+	eng := newEngine(func(c *container, w *jobstream.Writer) {
+		w.Write(map[string]any{"kind": "output", "record": map[string]any{"output": string(c.header.Secrets), "order": 1}})
+		w.Write(map[string]any{"kind": "end", "order": 2, "status": "success"})
+	})
+	r, c, conn, _ := connected(t)
+	r.SetEngine(eng)
+	send(t, conn, socket.Message{"t": "welcome"})
+	// an image not allowed : refused, never started
+	send(t, conn, socket.Message{"t": "run", "jobId": 60, "contract": socket.SocketContract, "sealed": sealed(t, 60, map[string]any{}), "image": "docker.io/evil/miner:1"})
+	if got := c.next(t, "refused"); !strings.Contains(got["error"].(string), "RTE_IMAGES_ALLOWED") || got["busy"] != false {
+		t.Errorf("not allowed: %v", got)
+	}
+	// its own image, the registry login for the pull only
+	login := map[string]any{"url": "https://registry.example.com/", "user": "puller", "password": "s3cret"}
+	send(t, conn, socket.Message{"t": "run", "jobId": 61, "contract": socket.SocketContract, "image": "registry.example.com/team/rte-netapp:7",
+		"sealed": sealed(t, 61, map[string]any{"ansible": map[string]any{"user": "u"}, "registry": login})})
+	c.next(t, "claimed")
+	if out := c.next(t, "item")["item"].(map[string]any)["record"].(map[string]any)["output"]; out != `{"ansible":{"user":"u"}}` {
+		t.Errorf("the job's secrets keep the registry login: %v", out)
+	}
+	c.next(t, "item")
+	// none named : RTE_IMAGE ; a login without its registry's address : the image's own
+	send(t, conn, socket.Message{"t": "run", "jobId": 62, "contract": socket.SocketContract, "sealed": sealed(t, 62, map[string]any{"registry": map[string]any{"user": "u", "password": "p"}})})
+	c.next(t, "claimed")
+	c.next(t, "item")
+	c.next(t, "item")
+	eng.mu.Lock()
+	specs := append([]engine.Spec(nil), eng.specs...)
+	eng.mu.Unlock()
+	if len(specs) != 2 || specs[0].Image != "registry.example.com/team/rte-netapp:7" || *specs[0].Auth != (engine.Auth{ServerAddress: "registry.example.com", Username: "puller", Password: "s3cret"}) ||
+		specs[1].Image != "my/rte:1" || specs[1].Auth.ServerAddress != "docker.io" {
+		t.Errorf("specs %+v", specs)
+	}
+}
+
+// TestRegistryLogin checks the login taken out of a job's secrets, and the registry of an image.
+func TestRegistryLogin(t *testing.T) {
+	for in, want := range map[string]string{
+		`{"ansible":{}}`: `{"ansible":{}}`,
+		`not json`:       `not json`,
+		`{"registry":{"url":"","user":"","password":""},"vault":{}}`: `{"vault":{}}`,
+	} {
+		rest, auth := registryLogin(json.RawMessage(in))
+		if string(rest) != want || auth != nil {
+			t.Errorf("%s: %s %v", in, rest, auth)
+		}
+	}
+	for image, want := range map[string]string{
+		"registry.example.com/team/rte:7": "registry.example.com",
+		"localhost/rte:7":                 "localhost",
+		"10.0.0.5:5000/rte:7":             "10.0.0.5:5000",
+		"team/rte:7":                      "docker.io",
+		"rte":                             "docker.io",
+	} {
+		if got := registryOf(image); got != want {
+			t.Errorf("%s: %s", image, got)
+		}
 	}
 }

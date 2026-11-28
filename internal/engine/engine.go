@@ -12,8 +12,21 @@ import (
 type Spec struct {
 	// JobID is its job: it labels the container, so a Runner that restarts finds it.
 	JobID int64
-	// Image is the RTE image it runs (RTE_IMAGE).
+	// Image is the image it runs: the one its job names, else RTE_IMAGE.
 	Image string
+	// Auth is the login of the registry its image is pulled from ; nil for none. Docker and Podman
+	// pull with it ; on Kubernetes the pods' image pull secrets (RTE_IMAGE_PULL_SECRETS) do.
+	Auth *Auth
+}
+
+// Auth is a registry's login, never kept: used for one pull.
+type Auth struct {
+	// ServerAddress is the registry (registry.example.com).
+	ServerAddress string `json:"serveraddress"`
+	// Username is the user.
+	Username string `json:"username"`
+	// Password is its password or token.
+	Password string `json:"password"`
 }
 
 // State is how a container is.

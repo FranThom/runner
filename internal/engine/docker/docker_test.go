@@ -3,6 +3,7 @@ package docker
 import (
 	"archive/tar"
 	"context"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -48,6 +49,8 @@ type host struct {
 	logs []byte
 	// vanish removes the socket once a container's binary is copied in
 	vanish bool
+	// auths are the registry logins the pulls came with, by image
+	auths map[string]string
 }
 
 // newHost starts a fake host.
@@ -102,6 +105,12 @@ func (h *host) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, `{}`)
 	case call == "POST /images/create":
 		image := r.URL.Query().Get("fromImage")
+		if a := r.Header.Get("X-Registry-Auth"); a != "" {
+			if h.auths == nil {
+				h.auths = map[string]string{}
+			}
+			h.auths[image] = a
+		}
 		fmt.Fprintln(w, `{"status":"Pulling"}`)
 		if strings.Contains(image, "denied") {
 			fmt.Fprintln(w, `{"error":"denied"}`)
@@ -235,6 +244,26 @@ func TestStart(t *testing.T) {
 	}
 	if !h.images["ghcr.io/x/rte:7"] {
 		t.Error("the image is pulled")
+	}
+	if len(h.auths) != 0 {
+		t.Errorf("a public image is pulled without a login: %v", h.auths)
+	}
+}
+
+// TestStartPrivate checks an image of a private registry: pulled with the job's registry login,
+// sent as the engine's X-Registry-Auth (JSON, base64url).
+func TestStartPrivate(t *testing.T) {
+	h := newHost(t)
+	e := engineOn(t, h)
+	auth := &engine.Auth{ServerAddress: "registry.example.com", Username: "puller", Password: "s3cret"}
+	if _, err := e.Start(context.Background(), engine.Spec{JobID: 9, Image: "registry.example.com/team/rte:7", Auth: auth}, strings.NewReader("")); err != nil {
+		t.Fatal(err)
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	raw, err := base64.URLEncoding.DecodeString(h.auths["registry.example.com/team/rte:7"])
+	if err != nil || string(raw) != `{"serveraddress":"registry.example.com","username":"puller","password":"s3cret"}` {
+		t.Errorf("auth %q %v", raw, err)
 	}
 }
 

@@ -68,6 +68,21 @@ The first path is the Runner's own: in a container of the same engine it finds i
 Run directly on a host, the Runner's paths are the host's.
 `PYTHONPATH`, when set on the Runner, reaches the jobs too. On Kubernetes, build what the jobs need into `RTE_IMAGE` instead.
 
+## An image per job
+
+A form may name the image its jobs run in (`executionEnvironment`); the controller sends it with the job and the Runner pulls it.
+The controller offers only its allowed images: the published RTE images and the Designer's built ones.
+
+| Setting | What it does |
+|---|---|
+| `RTE_IMAGE` | The image of a job that names none (the runner page's Default image wins over it) |
+| `RTE_IMAGES_ALLOWED` | Patterns of the images a job may name, `*` for any text (`ghcr.io/myteam/*`); empty: any |
+
+The Runner trusts the controller with the playbooks it runs, so it takes the image the controller sends by default.
+`RTE_IMAGES_ALLOWED` adds a check on the Runner's side, for a controller that is shared or less trusted.
+A private image is pulled with its registry's login, sent sealed with the job and never given to it.
+On Kubernetes the pods pull with `RTE_IMAGE_PULL_SECRETS` instead.
+
 ## Kubernetes
 
 On Kubernetes each job is a pod in the Runner's namespace (`RTE_NAMESPACE` for another one).

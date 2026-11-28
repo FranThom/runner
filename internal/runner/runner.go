@@ -466,6 +466,9 @@ func (r *Runner) Attach(s *socket.Session) {
 		"spooled":  r.spooled(),
 		"settings": now,
 		"env":      r.env,
+		// a job may name the image it runs in, and the one it runs in when it names none
+		"capabilities": []string{JobImageCapability},
+		"image":        settings.Image(),
 	})
 }
 
@@ -549,6 +552,10 @@ func (r *Runner) onRun(s *socket.Session, msg socket.Message) {
 			refuse(err.Error(), false)
 			return
 		}
+		if image, _ := msg["image"].(string); image != "" && !settings.ImageAllowed(image) {
+			refuse("the image "+image+" is not one this runner runs its jobs in (RTE_IMAGES_ALLOWED)", false)
+			return
+		}
 		r.start(s, id, msg, sec)
 	}
 }
@@ -581,13 +588,74 @@ func (r *Runner) start(s *socket.Session, id int64, msg socket.Message, sec json
 	spec, _ := msg["job"].(map[string]any)
 	paths, _ := msg["paths"].(map[string]any)
 	given, _ := msg["files"].(map[string]any)
+	// the image it runs in : the one it names, else RTE_IMAGE ; the login of its registry taken out
+	// of the secrets the job gets, used for the pull only
+	sec, auth := registryLogin(sec)
+	image, _ := msg["image"].(string)
+	if image == "" {
+		image = settings.Image()
+	}
+	if auth != nil && auth.ServerAddress == "" {
+		auth.ServerAddress = registryOf(image)
+	}
 	h := jobstream.Header{ID: id, Extravars: extravarsOf(spec["extravars"]), LastOrder: asInt(spec["lastOrder"]), Secrets: sec}
 	transfer := r.effective()["files"] == "transfer" && (given["playbooks"] != nil || len(asList(given["inventories"])) > 0)
 	cache, eng := r.cache, r.engine
+	box := engine.Spec{JobID: id, Image: image, Auth: auth}
 	go func() {
-		r.run(j, h, paths, given, transfer, cache, eng)
+		r.run(j, h, paths, given, transfer, cache, eng, box)
 		r.finish(j, id)
 	}()
+}
+
+// JobImageCapability is what the hello says so the controller may send a job the image it runs in.
+const JobImageCapability = "jobImage"
+
+// registryLogin takes the login of the registry of a job's image out of its secrets: it is the
+// runner's, for the pull, never the job's.
+//
+// Args:
+//
+//	sec: the job's secrets, as the controller sealed them.
+//
+// Returns:
+//
+//	The secrets without it, and the login (nil for none).
+func registryLogin(sec json.RawMessage) (json.RawMessage, *engine.Auth) {
+	var all map[string]json.RawMessage
+	if json.Unmarshal(sec, &all) != nil || all["registry"] == nil {
+		return sec, nil
+	}
+	var login struct {
+		URL      string `json:"url"`
+		User     string `json:"user"`
+		Password string `json:"password"`
+	}
+	_ = json.Unmarshal(all["registry"], &login)
+	delete(all, "registry")
+	rest, _ := json.Marshal(all)
+	if login.User == "" && login.Password == "" {
+		return rest, nil
+	}
+	host := strings.TrimSuffix(strings.TrimPrefix(strings.TrimPrefix(login.URL, "https://"), "http://"), "/")
+	return rest, &engine.Auth{ServerAddress: host, Username: login.User, Password: login.Password}
+}
+
+// registryOf is the registry an image is pulled from: its first part when it names a host (a dot,
+// a port or localhost), else Docker Hub.
+//
+// Args:
+//
+//	image: the image.
+//
+// Returns:
+//
+//	The registry.
+func registryOf(image string) string {
+	if first, _, found := strings.Cut(image, "/"); found && (strings.ContainsAny(first, ".:") || first == "localhost") {
+		return first
+	}
+	return "docker.io"
 }
 
 // finish marks a job's run ended: let go once its items are all acked.
@@ -634,7 +702,8 @@ func (r *Runner) emit(j *job, id int64, item socket.Item) {
 //	transfer: tells its files are fetched from the controller.
 //	cache: the cache of the jobs' files.
 //	eng: the engine.
-func (r *Runner) run(j *job, h jobstream.Header, paths, given map[string]any, transfer bool, cache *files.Cache, eng engine.Engine) {
+//	box: its container: its image, the login of its registry.
+func (r *Runner) run(j *job, h jobstream.Header, paths, given map[string]any, transfer bool, cache *files.Cache, eng engine.Engine, box engine.Spec) {
 	fail := func(message string) {
 		r.emit(j, h.ID, socket.Item{"kind": "end", "order": h.LastOrder + 1, "stream": "stderr", "status": "failed", "message": message, "artifacts": map[string]any{}})
 	}
@@ -687,7 +756,7 @@ func (r *Runner) run(j *job, h jobstream.Header, paths, given map[string]any, tr
 	ctx := context.Background()
 	in, out := io.Pipe()
 	go func() { out.CloseWithError(jobstream.WriteJob(out, h, folders)) }()
-	id, err := eng.Start(ctx, engine.Spec{JobID: h.ID, Image: settings.Image()}, in)
+	id, err := eng.Start(ctx, box, in)
 	in.Close()
 	if err != nil {
 		fail("[ERROR]: the job's container could not start: " + err.Error())
