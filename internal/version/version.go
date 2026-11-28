@@ -6,4 +6,4 @@ package version
 // image its jobs' pods copy it from. Follow app release moves it, and Release reads it from this
 // line to name the release, so it stays one line of the form const App = "x.y.z" ; 0.0.0 until
 // the first release followed, which releases nothing.
-const App = "0.0.0"
+const App = "7.8.0"

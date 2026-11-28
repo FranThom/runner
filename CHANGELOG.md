@@ -5,6 +5,10 @@ The changes made to the Runner between two releases wait under Unreleased and go
 
 ## Unreleased
 
+## 7.8.0
+
+The RTE Runner of [AnsibleForms 7.8.0](https://github.com/ansibleforms/ansibleforms/releases/tag/7.8.0).
+
 ### Added
 
 - **Written in Go:** the RTE Runner of AnsibleForms, with its outbound and inbound modes
@@ -12,3 +16,4 @@ The changes made to the Runner between two releases wait under Unreleased and go
 - **Docker, Podman or Kubernetes:** `RTE_ENGINE` picks the engine; a pod per job on Kubernetes
 - **Survives a restart:** a restarted Runner finds its jobs' containers and reads on where it stopped
 - **Its image and binaries:** `ghcr.io/ansibleforms/ansibleforms-rte-runner`, and static binaries for Linux
+
