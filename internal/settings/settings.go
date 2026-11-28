@@ -1,0 +1,348 @@
+// Package settings reads the Runner's settings from its environment. Each one is read when it is
+// asked for, so a test can set the environment first.
+//
+// The names, defaults and ranges are the controller's own Runner's (server/src/rte in the
+// application, its socket/settings.js and config/*.config.js): a Runner set up for that one
+// starts unchanged with this one, its folders where they were.
+package settings
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+)
+
+// ─── where it keeps its files ─────────────────────────────────────────────────
+
+// Persistent is the folder its default folders are in: the controller's own Runner's
+// persistent folder, so a volume mounted there for it serves this one too. The tests move it.
+var Persistent = "/app/dist/persistent"
+
+// pathOr reads a folder's setting.
+//
+// Args:
+//
+//	name: the variable.
+//	def: its folder under Persistent when it is not set.
+//
+// Returns:
+//
+//	The folder.
+func pathOr(name, def string) string {
+	if v := strings.TrimSpace(os.Getenv(name)); v != "" {
+		return v
+	}
+	return filepath.Join(Persistent, def)
+}
+
+// SpoolDir is where a job's items wait until the controller stored them (RTE_SPOOL_PATH).
+//
+// Returns:
+//
+//	The folder.
+func SpoolDir() string { return pathOr("RTE_SPOOL_PATH", "rte-spool") }
+
+// CacheDir is where the files the controller sent for its jobs are kept (RTE_CACHE_PATH).
+//
+// Returns:
+//
+//	The folder.
+func CacheDir() string { return pathOr("RTE_CACHE_PATH", "rte-files") }
+
+// AnsiblePath is the local playbooks' folder (ANSIBLE_PATH).
+//
+// Returns:
+//
+//	The folder.
+func AnsiblePath() string { return pathOr("ANSIBLE_PATH", "playbooks") }
+
+// InventoryPath is the local inventories' folder (INVENTORY_PATH).
+//
+// Returns:
+//
+//	The folder.
+func InventoryPath() string { return pathOr("INVENTORY_PATH", "inventories") }
+
+// RepoPath is the folder the controller's repositories are in, when they are mounted (REPO_PATH).
+//
+// Returns:
+//
+//	The folder.
+func RepoPath() string { return pathOr("REPO_PATH", "repositories") }
+
+// ─── who it is ────────────────────────────────────────────────────────────────
+
+// Modes are the ways a Runner meets its controller: it dials the controller, or the controller
+// dials it. The controller's own Runner also has a database mode ; this one has not.
+var Modes = []string{"outbound", "inbound"}
+
+// Mode is how it meets the controller (RTE_MODE), lower case.
+//
+// Returns:
+//
+//	The mode as it is set ; Problems says when it is none of Modes.
+func Mode() string { return strings.ToLower(strings.TrimSpace(os.Getenv("RTE_MODE"))) }
+
+// Port is the port it listens on: its probes, and the controller's socket in inbound mode (PORT,
+// 8000 by default).
+//
+// Returns:
+//
+//	The port.
+func Port() int {
+	if p, err := strconv.Atoi(strings.TrimSpace(os.Getenv("PORT"))); err == nil && p > 0 && p < 65536 {
+		return p
+	}
+	return 8000
+}
+
+// ListenHost is the address it listens on (LISTEN_HOST), every interface by default.
+//
+// Returns:
+//
+//	The host.
+func ListenHost() string {
+	if h := strings.TrimSpace(os.Getenv("LISTEN_HOST")); h != "" {
+		return h
+	}
+	return "0.0.0.0"
+}
+
+// hostname is the host's name ; the tests replace it.
+var hostname = os.Hostname
+
+// Hostname is the host's name, empty when it cannot be read.
+//
+// Returns:
+//
+//	The name.
+func Hostname() string {
+	h, _ := hostname()
+	return h
+}
+
+// NodeID is the name it goes by among the controller's nodes: rte-<hostname>-<port>, the same
+// after a restart of the same container, as the controller's own Runner's.
+//
+// Returns:
+//
+//	The node id.
+func NodeID() string { return fmt.Sprintf("rte-%s-%d", Hostname(), Port()) }
+
+// Name is its name in the controller's Runners (RTE_NAME), its node id by default.
+//
+// Returns:
+//
+//	The name.
+func Name() string {
+	if n := strings.TrimSpace(os.Getenv("RTE_NAME")); n != "" {
+		return n
+	}
+	return NodeID()
+}
+
+// Token is its own token (RTE_TOKEN): the controller keeps it for it once it joins, and seals
+// each job's credentials with it.
+//
+// Returns:
+//
+//	The token.
+func Token() string { return os.Getenv("RTE_TOKEN") }
+
+// JoinToken is the join token (RTE_JOIN_TOKEN) that approves it at once, the first time.
+//
+// Returns:
+//
+//	The join token, empty when it has none.
+func JoinToken() string { return strings.TrimSpace(os.Getenv("RTE_JOIN_TOKEN")) }
+
+// URL is its own address, the one the controller dials in inbound mode (RTE_URL).
+//
+// Returns:
+//
+//	The address, empty when it is not set.
+func URL() string { return strings.TrimSpace(os.Getenv("RTE_URL")) }
+
+// ─── its controller ───────────────────────────────────────────────────────────
+
+// ControllerURL is the controller's address (CONTROLLER_URL, APP_URL before 7.6 ; an empty one is
+// not set).
+//
+// Returns:
+//
+//	The address, empty when neither is set.
+func ControllerURL() string {
+	if u := strings.TrimSpace(os.Getenv("CONTROLLER_URL")); u != "" {
+		return u
+	}
+	return strings.TrimSpace(os.Getenv("APP_URL"))
+}
+
+// ControllerTLSVerify tells whether it checks the controller's certificate
+// (CONTROLLER_TLS_VERIFY=0 : a self-signed one, in one trusted network only ; APP_TLS_VERIFY
+// before 7.6 ; an empty one is not set).
+//
+// Returns:
+//
+//	False only when the setting is 0.
+func ControllerTLSVerify() bool {
+	if v := strings.TrimSpace(os.Getenv("CONTROLLER_TLS_VERIFY")); v != "" {
+		return v != "0"
+	}
+	return strings.TrimSpace(os.Getenv("APP_TLS_VERIFY")) != "0"
+}
+
+// ─── its own HTTPS and metrics ────────────────────────────────────────────────
+
+// HTTPS tells whether it serves HTTPS (HTTPS=1).
+//
+// Returns:
+//
+//	True when HTTPS is 1.
+func HTTPS() bool { return strings.TrimSpace(os.Getenv("HTTPS")) == "1" }
+
+// HTTPSCert is its certificate's file (HTTPS_CERT).
+//
+// Returns:
+//
+//	The file.
+func HTTPSCert() string { return pathOr("HTTPS_CERT", filepath.Join("certificates", "cert.pem")) }
+
+// HTTPSKey is its private key's file (HTTPS_KEY).
+//
+// Returns:
+//
+//	The file.
+func HTTPSKey() string { return pathOr("HTTPS_KEY", filepath.Join("certificates", "key.pem")) }
+
+// MetricsToken is the token /metrics asks for (METRICS_TOKEN) ; without one, /metrics is off.
+//
+// Returns:
+//
+//	The token.
+func MetricsToken() string { return os.Getenv("METRICS_TOKEN") }
+
+// ─── the settings the controller may also set ─────────────────────────────────
+
+// Tunable is a setting the controller's Runner page may set over the environment's: its key in
+// the controller's settings message, its variable, its range or its values, and its default.
+type Tunable struct {
+	// Key is its name in the controller's settings message.
+	Key string
+	// Env is its environment variable.
+	Env string
+	// Min and Max bound a number.
+	Min, Max int
+	// Values are an enum's values ; none for a number.
+	Values []string
+	// Def is its default: a number's, or an enum's.
+	Def any
+}
+
+// Tunables are the settings the controller's Runner page may set, as the controller has them.
+var Tunables = []Tunable{
+	{Key: "maxJobs", Env: "RTE_MAX_JOBS", Min: 0, Max: 10000, Def: 10},
+	{Key: "cacheMb", Env: "RTE_CACHE_MB", Min: 0, Max: 1048576, Def: 1024},
+	{Key: "files", Env: "RTE_FILES", Values: []string{"transfer", "local"}, Def: "transfer"},
+	{Key: "drainSeconds", Env: "RTE_DRAIN_SECONDS", Min: 0, Max: 86400, Def: 25},
+}
+
+// Parse reads a raw value of a tunable setting as the controller does: an enum's value in lower
+// case among its values, a number a whole number in its range.
+//
+// Args:
+//
+//	raw: the value, from the environment (a string) or the controller (a string or a number).
+//
+// Returns:
+//
+//	The value (a string or an int), and false when it is empty or not one.
+func (s Tunable) Parse(raw any) (any, bool) {
+	var text string
+	switch v := raw.(type) {
+	case string:
+		text = strings.TrimSpace(v)
+	case float64:
+		text = strconv.FormatFloat(v, 'f', -1, 64)
+	case int:
+		text = strconv.Itoa(v)
+	default:
+		return nil, false
+	}
+	if text == "" {
+		return nil, false
+	}
+	if s.Values != nil {
+		text = strings.ToLower(text)
+		for _, v := range s.Values {
+			if v == text {
+				return v, true
+			}
+		}
+		return nil, false
+	}
+	n, err := strconv.Atoi(text)
+	if err != nil || n < s.Min || n > s.Max {
+		return nil, false
+	}
+	return n, true
+}
+
+// FromEnv reads the tunable settings set in the environment, and says which are set but not
+// valid.
+//
+// Returns:
+//
+//	The valid ones by their key, and a warning for each one that is set but not valid.
+func FromEnv() (map[string]any, []string) {
+	set := map[string]any{}
+	var warnings []string
+	for _, s := range Tunables {
+		raw := os.Getenv(s.Env)
+		if strings.TrimSpace(raw) == "" {
+			continue
+		}
+		if v, ok := s.Parse(raw); ok {
+			set[s.Key] = v
+			continue
+		}
+		if s.Values != nil {
+			warnings = append(warnings, fmt.Sprintf("%s=%q is not one of %s: %v is used", s.Env, raw, strings.Join(s.Values, ", "), s.Def))
+		} else {
+			warnings = append(warnings, fmt.Sprintf("%s=%q is not a whole number from %d to %d: %v is used", s.Env, raw, s.Min, s.Max, s.Def))
+		}
+	}
+	return set, warnings
+}
+
+// ─── can it start ─────────────────────────────────────────────────────────────
+
+// Problems says why the Runner cannot start, when it cannot: its mode, its token, the
+// controller's address it dials, its own address for the controller to dial.
+//
+// Returns:
+//
+//	The problems ; none when it can start.
+func Problems() []string {
+	var problems []string
+	switch Mode() {
+	case "outbound":
+		if ControllerURL() == "" {
+			problems = append(problems, "set CONTROLLER_URL, the controller's address it dials")
+		}
+	case "inbound":
+		if ControllerURL() != "" && URL() == "" {
+			problems = append(problems, "set RTE_URL, its own address the controller dials")
+		}
+	case "database", "":
+		problems = append(problems, "set RTE_MODE to outbound or inbound: the database mode is the controller's own Runner's, until 8.0")
+	default:
+		problems = append(problems, fmt.Sprintf("RTE_MODE=%q is not a mode: set outbound or inbound", Mode()))
+	}
+	if len(Token()) < 16 {
+		problems = append(problems, "set RTE_TOKEN (at least 16 characters)")
+	}
+	return problems
+}

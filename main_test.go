@@ -1,0 +1,285 @@
+package main
+
+import (
+	"encoding/json"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/ansibleforms/runner/internal/shutdown"
+	"github.com/ansibleforms/runner/internal/version"
+)
+
+// output runs a command with stdout and stderr read.
+//
+// Args:
+//
+//	t: the test.
+//	args: its arguments.
+//
+// Returns:
+//
+//	Its exit code, and what it wrote to stdout and to stderr.
+func output(t *testing.T, args ...string) (int, string, string) {
+	t.Helper()
+	pipe := func(f **os.File) func() string {
+		r, w, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		was := *f
+		*f = w
+		done := make(chan string)
+		go func() { b, _ := io.ReadAll(r); done <- string(b) }()
+		return func() string { w.Close(); *f = was; return <-done }
+	}
+	out, errs := pipe(&os.Stdout), pipe(&os.Stderr)
+	code := command(args)
+	return code, out(), errs()
+}
+
+// TestMainCallsExit checks main hands command's code to exit.
+func TestMainCallsExit(t *testing.T) {
+	was, wasArgs := exit, os.Args
+	defer func() { exit, os.Args = was, wasArgs }()
+	got := -1
+	exit = func(code int) { got = code }
+	os.Args = []string{"ansibleforms-rte-runner", "version"}
+	r, w, _ := os.Pipe()
+	stdout := os.Stdout
+	os.Stdout = w
+	main()
+	w.Close()
+	os.Stdout = stdout
+	_, _ = io.ReadAll(r)
+	if got != 0 {
+		t.Errorf("main exits %d", got)
+	}
+}
+
+// TestVersion checks that version prints the Runner's version.
+func TestVersion(t *testing.T) {
+	code, out, _ := output(t, "version")
+	if code != 0 || strings.TrimSpace(out) != version.App {
+		t.Errorf("exit %d, printed %q", code, out)
+	}
+}
+
+// TestUsage checks --help and a command or flag it does not know.
+func TestUsage(t *testing.T) {
+	if code, _, errs := output(t, "--help"); code != 0 || !strings.Contains(errs, "health") {
+		t.Errorf("--help: exit %d, %q", code, errs)
+	}
+	if code, _, errs := output(t, "build"); code != 2 || !strings.Contains(errs, "'build' is no command") {
+		t.Errorf("an unknown command: exit %d, %q", code, errs)
+	}
+	if code, _, _ := output(t, "--nope"); code != 2 {
+		t.Errorf("an unknown flag: exit %d", code)
+	}
+}
+
+// TestHealth checks that health is 0 while its port takes a connection, 1 once nothing listens.
+func TestHealth(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PORT", strconv.Itoa(l.Addr().(*net.TCPAddr).Port))
+	if code, _, _ := output(t, "health"); code != 0 {
+		t.Errorf("listening: exit %d", code)
+	}
+	l.Close()
+	if code, _, _ := output(t, "health"); code != 1 {
+		t.Errorf("nothing listening: exit %d", code)
+	}
+}
+
+// ─── run ──────────────────────────────────────────────────────────────────────
+
+// runEnv sets what run needs: a mode, its token, a controller, a spool folder, a free port, and a
+// fresh stopped.
+//
+// Args:
+//
+//	t: the test.
+//	mode: its mode.
+//
+// Returns:
+//
+//	Its port.
+func runEnv(t *testing.T, mode string) int {
+	t.Helper()
+	l, _ := net.Listen("tcp", "127.0.0.1:0")
+	port := l.Addr().(*net.TCPAddr).Port
+	l.Close()
+	t.Setenv("PORT", strconv.Itoa(port))
+	t.Setenv("LISTEN_HOST", "127.0.0.1")
+	t.Setenv("RTE_MODE", mode)
+	t.Setenv("RTE_TOKEN", "token-0123456789abcdef")
+	t.Setenv("CONTROLLER_URL", "")
+	if mode == "outbound" {
+		t.Setenv("CONTROLLER_URL", "http://127.0.0.1:1")
+	}
+	t.Setenv("RTE_SPOOL_PATH", filepath.Join(t.TempDir(), "spool"))
+	wasStopped := stopped
+	stopped = make(chan struct{})
+	t.Cleanup(func() { stopped = wasStopped })
+	return port
+}
+
+// get asks a probe.
+//
+// Args:
+//
+//	port: the Runner's port.
+//	path: the probe.
+//
+// Returns:
+//
+//	Its status and what it said, 0 when it does not answer.
+func get(port int, path string) (int, map[string]string) {
+	resp, err := http.Get("http://127.0.0.1:" + strconv.Itoa(port) + path)
+	if err != nil {
+		return 0, nil
+	}
+	defer resp.Body.Close()
+	var body map[string]string
+	_ = json.NewDecoder(resp.Body).Decode(&body)
+	return resp.StatusCode, body
+}
+
+// started runs run in the background and waits for its probes.
+//
+// Args:
+//
+//	t: the test.
+//	port: its port.
+//
+// Returns:
+//
+//	What run returns, once stopped is closed.
+func started(t *testing.T, port int) chan int {
+	t.Helper()
+	done := make(chan int, 1)
+	go func() { done <- run() }()
+	for i := 0; i < 200; i++ {
+		if code, _ := get(port, "/live"); code == http.StatusOK {
+			return done
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("its probes never answered")
+	return nil
+}
+
+// TestRunOutbound checks an outbound Runner: alive, not ready until the controller welcomed it,
+// and run returns 0 once stopped.
+func TestRunOutbound(t *testing.T) {
+	port := runEnv(t, "outbound")
+	t.Setenv("RTE_MAX_JOBS", "many")
+	done := started(t, port)
+	if code, body := get(port, "/live"); code != http.StatusOK || body["status"] != "live" {
+		t.Errorf("/live %d %v", code, body)
+	}
+	if code, body := get(port, "/ready"); code != http.StatusServiceUnavailable || body["reason"] != "not connected to the controller" {
+		t.Errorf("/ready %d %v", code, body)
+	}
+	close(stopped)
+	if code := <-done; code != 0 {
+		t.Errorf("run returns %d", code)
+	}
+}
+
+// TestRunInbound checks an inbound Runner is ready while it does not stop.
+func TestRunInbound(t *testing.T) {
+	port := runEnv(t, "inbound")
+	done := started(t, port)
+	if code, body := get(port, "/ready"); code != http.StatusOK || body["status"] != "ready" {
+		t.Errorf("/ready %d %v", code, body)
+	}
+	close(stopped)
+	<-done
+}
+
+// TestReadyWhileStopping checks /ready says stopping once the process stops.
+func TestReadyWhileStopping(t *testing.T) {
+	t.Setenv("RTE_MODE", "inbound")
+	stopping = func() bool { return true }
+	defer func() { stopping = shutdown.IsStopping }()
+	rec := &recorder{header: http.Header{}}
+	probes(func() bool { return true }).ServeHTTP(rec, httpRequest(t, "/ready"))
+	if rec.status != http.StatusServiceUnavailable || !strings.Contains(rec.body, "stopping") {
+		t.Errorf("/ready while stopping: %d %s", rec.status, rec.body)
+	}
+}
+
+// TestRunRefuses checks run refuses to start without its settings, or without its spool folder.
+func TestRunRefuses(t *testing.T) {
+	t.Setenv("RTE_MODE", "")
+	if code, _, errs := output(t, "run"); code != 1 || !strings.Contains(errs, "refusing to start") {
+		t.Errorf("no settings: exit %d, %q", code, errs)
+	}
+	runEnv(t, "inbound")
+	file := filepath.Join(t.TempDir(), "a-file")
+	_ = os.WriteFile(file, nil, 0o600)
+	t.Setenv("RTE_SPOOL_PATH", filepath.Join(file, "spool"))
+	if code, _, errs := output(t, "run"); code != 1 || !strings.Contains(errs, "spool folder") {
+		t.Errorf("no spool folder: exit %d, %q", code, errs)
+	}
+}
+
+// TestRunCannotListen checks run says so when its port is taken, and still runs.
+func TestRunCannotListen(t *testing.T) {
+	runEnv(t, "inbound")
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	t.Setenv("PORT", strconv.Itoa(l.Addr().(*net.TCPAddr).Port))
+	done := make(chan int, 1)
+	go func() { done <- run() }()
+	time.Sleep(100 * time.Millisecond)
+	close(stopped)
+	if code := <-done; code != 0 {
+		t.Errorf("run returns %d", code)
+	}
+}
+
+// ─── a response, without a server ────────────────────────────────────────────
+
+// recorder is an http.ResponseWriter that keeps what is written.
+type recorder struct {
+	header http.Header
+	status int
+	body   string
+}
+
+func (r *recorder) Header() http.Header         { return r.header }
+func (r *recorder) WriteHeader(status int)      { r.status = status }
+func (r *recorder) Write(b []byte) (int, error) { r.body += string(b); return len(b), nil }
+
+// httpRequest makes a GET request for a path.
+//
+// Args:
+//
+//	t: the test.
+//	path: the path.
+//
+// Returns:
+//
+//	The request.
+func httpRequest(t *testing.T, path string) *http.Request {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodGet, path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return req
+}

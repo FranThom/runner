@@ -1,0 +1,93 @@
+name: CI
+
+# Checks every pull request and every push to main or a release/<major>.x line as a release
+# would build it: the code is formatted (gofmt), go vet finds nothing, the tests pass and cover
+# every statement, and the Runner builds for Linux on amd64 and arm64 and prints the version of
+# internal/version (version.App) back. Nothing is published. A Dependabot bump has to pass it
+# before it is merged.
+#
+# The main ruleset requires one check, CI passed, which passes only when every job did: a job
+# added later is covered without changing the ruleset.
+
+on:
+  pull_request:
+  push:
+    branches: [main, 'release/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: Formatted
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "::error::not formatted with gofmt: $unformatted"
+            exit 1
+          fi
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test
+        run: go test -race ./...
+
+      # every statement is run by a test : the total has to be 100.0%, and what is not covered
+      # is listed when it is not
+      - name: Coverage
+        run: |
+          set -euo pipefail
+          go test -coverpkg=./... -coverprofile=coverage.out ./... > /dev/null
+          total="$(go tool cover -func=coverage.out | awk '/^total:/ {print $3}')"
+          echo "Coverage: $total"
+          if [ "$total" != "100.0%" ]; then
+            go tool cover -func=coverage.out | grep -v "100.0%"
+            echo "::error::Coverage is $total, not 100.0%."; exit 1
+          fi
+
+      # its version is read from its one line exactly as the release workflow reads it, and the
+      # binary has to say it
+      - name: Build
+        run: |
+          set -euo pipefail
+          version="$(sed -nE 's/^const App = "([0-9]+\.[0-9]+\.[0-9]+)"$/\1/p' internal/version/version.go)"
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::internal/version/version.go needs exactly one line const App = \"x.y.z\"."; exit 1
+          fi
+          for arch in amd64 arm64; do
+            CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -trimpath -ldflags "-s -w" \
+              -o "/tmp/ansibleforms-rte-runner_linux_$arch" .
+          done
+          printed="$(/tmp/ansibleforms-rte-runner_linux_amd64 version)"
+          [ "$printed" = "$version" ] || { echo "::error::The binary says '$printed', not $version."; exit 1; }
+
+  # The one check the ruleset requires, so a job added later is covered without
+  # changing the ruleset. This passes only when every job did.
+  passed:
+    name: CI passed
+    if: always()
+    needs: [test]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Every job passed
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "Job results: $RESULTS"
+          for result in $RESULTS; do
+            [ "$result" = "success" ] || { echo "::error::A CI job ended with '$result'."; exit 1; }
+          done

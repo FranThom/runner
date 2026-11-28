@@ -1,0 +1,189 @@
+// Command ansibleforms-rte-runner runs the playbooks of an AnsibleForms controller: its RTE
+// Runner. It meets the controller in one of two modes (RTE_MODE): it dials the controller
+// (outbound), or the controller dials it (inbound). Either way one socket carries the jobs the
+// controller hands it and what they send back.
+//
+//	ansibleforms-rte-runner [command]
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"net"
+	"net/http"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/ansibleforms/runner/internal/logger"
+	"github.com/ansibleforms/runner/internal/settings"
+	"github.com/ansibleforms/runner/internal/shutdown"
+	"github.com/ansibleforms/runner/internal/version"
+)
+
+// usage lists the commands (--help). The Runner takes its settings from its environment
+// (.env.example lists them), so it has no flags.
+func usage() {
+	fmt.Fprint(os.Stderr, `AnsibleForms RTE Runner
+
+  ansibleforms-rte-runner [command]
+
+Commands:
+  run      meet the controller and run the jobs it hands over (default)
+  health   exit 0 when its probes answer: the image's HEALTHCHECK
+  version  print its version
+
+Its settings are environment variables: RTE_MODE, RTE_TOKEN, RTE_JOIN_TOKEN, RTE_NAME, RTE_URL,
+CONTROLLER_URL, PORT and LOG_LEVEL, and the others .env.example lists.
+`)
+}
+
+// What main and run call, the tests replace: the process's exit, what run waits on once
+// started, and whether the process stops. Nothing closes stopped in the process: SIGTERM runs the closers of internal/shutdown,
+// which end it.
+var (
+	exit     = os.Exit
+	stopped  = make(chan struct{})
+	stopping = shutdown.IsStopping
+)
+
+func main() {
+	exit(command(os.Args[1:]))
+}
+
+// command runs the command its arguments name.
+//
+// Args:
+//
+//	args: the arguments, without the program's name.
+//
+// Returns:
+//
+//	The exit code: 0 done, 1 unhealthy or unable to start, 2 a command or flag it does not
+//	know ; run never returns in the process.
+func command(args []string) int {
+	flags := flag.NewFlagSet("ansibleforms-rte-runner", flag.ContinueOnError)
+	flags.Usage = usage
+	if err := flags.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	name := "run"
+	if flags.NArg() > 0 {
+		name = flags.Arg(0)
+	}
+	switch name {
+	case "run":
+		return run()
+	case "health":
+		return health()
+	case "version":
+		fmt.Println(version.App)
+		return 0
+	}
+	fmt.Fprintf(os.Stderr, "ansibleforms-rte-runner: '%s' is no command\n\n", name)
+	usage()
+	return 2
+}
+
+// health is the image's HEALTHCHECK: healthy when its port takes a connection.
+//
+// Returns:
+//
+//	The exit code: 0 healthy, 1 not.
+func health() int {
+	conn, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(settings.Port())), 4500*time.Millisecond)
+	if err != nil {
+		return 1
+	}
+	_ = conn.Close()
+	return 0
+}
+
+// answer writes a probe's JSON answer.
+//
+// Args:
+//
+//	w: the response.
+//	status: its HTTP status.
+//	body: what it says.
+func answer(w http.ResponseWriter, status int, body map[string]string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(body)
+}
+
+// probes are its container's probes, as the controller's own Runner answers them: /live while it
+// runs, /ready once it can take jobs.
+//
+// Args:
+//
+//	connected: tells whether the controller welcomed it (outbound mode) ; inbound is ready while
+//	  it does not stop.
+//
+// Returns:
+//
+//	The handler.
+func probes(connected func() bool) http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/live", func(w http.ResponseWriter, r *http.Request) {
+		answer(w, http.StatusOK, map[string]string{"status": "live"})
+	})
+	mux.HandleFunc("/ready", func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case stopping():
+			answer(w, http.StatusServiceUnavailable, map[string]string{"status": "not ready", "reason": "stopping"})
+		case settings.Mode() == "outbound" && !connected():
+			answer(w, http.StatusServiceUnavailable, map[string]string{"status": "not ready", "reason": "not connected to the controller"})
+		default:
+			answer(w, http.StatusOK, map[string]string{"status": "ready"})
+		}
+	})
+	return mux
+}
+
+// run starts the Runner and keeps it running until SIGTERM or SIGINT.
+//
+// Returns:
+//
+//	1 when it cannot start ; otherwise 0, once stopped is closed (in the tests only).
+func run() int {
+	shutdown.Install()
+	// step 1 : its settings, or why it cannot start ; the ones that are set but not valid said
+	if problems := settings.Problems(); len(problems) > 0 {
+		fmt.Fprintf(os.Stderr, "Runner: %s ; refusing to start\n", strings.Join(problems, " ; "))
+		return 1
+	}
+	_, warnings := settings.FromEnv()
+	for _, w := range warnings {
+		logger.Warning("Runner: %s", w)
+	}
+	if err := os.MkdirAll(settings.SpoolDir(), 0o700); err != nil {
+		fmt.Fprintf(os.Stderr, "Runner: its spool folder %s cannot be made (%v) ; refusing to start\n", settings.SpoolDir(), err)
+		return 1
+	}
+
+	// step 2 : its probes ; the controller's socket comes next
+	server := &http.Server{
+		Addr:              net.JoinHostPort(settings.ListenHost(), strconv.Itoa(settings.Port())),
+		Handler:           probes(func() bool { return false }),
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+	go func() {
+		if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			logger.Error("Runner: it cannot listen on %s: %v", server.Addr, err)
+		}
+	}()
+	shutdown.OnShutdown("listener", server.Close)
+	logger.Notice("Runner '%s' %s starting, %s", settings.Name(), version.App, settings.Mode())
+
+	<-stopped
+	// released (in the tests only)
+	_ = server.Close()
+	return 0
+}
