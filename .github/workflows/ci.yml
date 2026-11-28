@@ -75,6 +75,31 @@ jobs:
           printed="$(/tmp/ansibleforms-rte-runner_linux_amd64 version)"
           [ "$printed" = "$version" ] || { echo "::error::The binary says '$printed', not $version."; exit 1; }
 
+  # The Runner's image built and started: its binary says its version, the cp a job's pod copies
+  # it with is there, and without its settings it refuses to start, saying why.
+  image:
+    name: Image
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          load: true
+          tags: ansibleforms-rte-runner:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Smoke test the image
+        run: |
+          set -euo pipefail
+          docker run --rm ansibleforms-rte-runner:ci version
+          docker run --rm --entrypoint sh ansibleforms-rte-runner:ci -c "command -v cp && test -x /usr/local/bin/ansibleforms-rte-runner"
+          out=$(docker run --rm ansibleforms-rte-runner:ci 2>&1 || true)
+          echo "$out"
+          echo "$out" | grep -q "set RTE_TOKEN"
+
   # A real playbook in a real job's container, on Docker and on Podman: the Runner's static
   # binary copied into the RTE image, the job streamed in, its lines read back as the container's
   # logs ; one job ends successfully, one stopped ends as aborted (the integration tag).
@@ -115,7 +140,7 @@ jobs:
   passed:
     name: CI passed
     if: always()
-    needs: [test, playbook]
+    needs: [test, image, playbook]
     runs-on: ubuntu-latest
     steps:
       - name: Every job passed

@@ -3,11 +3,21 @@ version: 2
 # Every pending update gets its pull request at once (open-pull-requests-limit: 100 on each
 # entry, as Dependabot has no unlimited value), instead of five at a time per entry.
 
-# Keeps the Go modules and the workflow actions up to date (the image's pins too, once it has
-# one). Never grouped : one pull request per dependency, majors included (read their changelog).
+# Keeps the Go modules, the image's pins (Go, Alpine) and the workflow actions up to date. Never
+# grouped : one pull request per dependency, majors included (read their changelog).
 
 updates:
   - package-ecosystem: gomod
+    open-pull-requests-limit: 100
+    directory: /
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: build
+      include: scope
+
+  - package-ecosystem: docker
+
     open-pull-requests-limit: 100
     directory: /
     schedule:
