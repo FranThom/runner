@@ -8,11 +8,14 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/coder/websocket"
 
+	"github.com/ansibleforms/runner/internal/ansible"
+	"github.com/ansibleforms/runner/internal/output"
 	"github.com/ansibleforms/runner/internal/socket"
 )
 
@@ -275,7 +278,7 @@ func TestRun(t *testing.T) {
 		"the controller sent contract 2":    {"t": "run", "jobId": 5, "contract": 2},
 		"the controller sent contract none": {"t": "run", "jobId": 5},
 		"the controller sent contract ?":    {"t": "run", "jobId": 5, "contract": "3"},
-		"does not run playbooks yet":        {"t": "run", "jobId": 5, "contract": socket.SocketContract},
+		"without its sealed secrets":        {"t": "run", "jobId": 5, "contract": socket.SocketContract},
 	} {
 		send(t, conn, want)
 		if got := c.next(t, "refused"); !strings.Contains(got["error"].(string), msg) || got["busy"] != false {
@@ -421,5 +424,200 @@ func TestResumeSpoolsUnreadable(t *testing.T) {
 	t.Setenv("RTE_SPOOL_PATH", filepath.Join(t.TempDir(), "missing"))
 	if err := New().ResumeSpools(); err == nil {
 		t.Error("a missing spool folder")
+	}
+}
+
+// ─── jobs run ─────────────────────────────────────────────────────────────────
+
+// sealed seals a job's secrets for the Runner, as the controller does.
+//
+// Args:
+//
+//	t: the test.
+//	id: the job.
+//	secrets: the secrets.
+//
+// Returns:
+//
+//	The sealed bundle, as the run message carries it.
+func sealed(t *testing.T, id int64, secrets any) map[string]any {
+	t.Helper()
+	b, err := socket.SealJobSecrets(secrets, "token-0123456789abcdef", id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, _ := json.Marshal(b)
+	var m map[string]any
+	_ = json.Unmarshal(data, &m)
+	return m
+}
+
+// TestRunJob checks a job handed over: claimed, its secrets opened, run with its extra vars and
+// paths, each of its run's calls an item, its secrets masked ; let go once ended and acked.
+func TestRunJob(t *testing.T) {
+	env(t)
+	t.Setenv("RTE_FILES", "local")
+	var signalled []int
+	wasRun, wasKill := runPlaybook, kill
+	defer func() { runPlaybook, kill = wasRun, wasKill }()
+	kill = func(pid int, _ syscall.Signal) error { signalled = append(signalled, pid); return nil }
+	got := make(chan ansible.Job, 1)
+	runPlaybook = func(j ansible.Job, sec ansible.Secrets, io ansible.IO) {
+		j.Mask.Add(sec.Ansible.Password)
+		got <- j
+		io.Started(4242)
+		io.Output(output.Record{Output: "pw is s3cret-pw", Stream: "stdout", Order: 8})
+		io.Events([]map[string]any{{"type": "ok", "result": "s3cret-pw"}})
+		io.Log("log s3cret-pw")
+		if io.AbortRequested() {
+			io.ResetAbort()
+		}
+		io.Exited()
+		io.End(9, "stdout", "success", "done s3cret-pw", map[string]any{"a": 1})
+	}
+	r, c, conn, _ := connected(t)
+	send(t, conn, socket.Message{"t": "welcome"})
+	send(t, conn, socket.Message{"t": "cancel", "jobId": 31})
+	send(t, conn, socket.Message{"t": "run", "jobId": 31, "contract": socket.SocketContract,
+		"sealed": sealed(t, 31, map[string]any{"ansible": map[string]any{"user": "u", "password": "s3cret-pw"}}),
+		"job":    map[string]any{"extravars": `{"__playbook__":"site.yml"}`, "lastOrder": 7},
+		"paths":  map[string]any{"playbookRepo": nil, "inventoryRepos": []any{"inv", "../bad"}}})
+	if m := c.next(t, "claimed"); m["jobId"] != 31.0 {
+		t.Errorf("claimed %v", m)
+	}
+	j := <-got
+	if j.ID != 31 || j.LastOrder != 7 || j.Extravars["__playbook__"] != "site.yml" || len(j.InventoryRoots) != 2 {
+		t.Errorf("job %+v", j)
+	}
+	kinds := []string{}
+	for i := 0; i < 6; i++ {
+		item := c.next(t, "item")["item"].(map[string]any)
+		kinds = append(kinds, item["kind"].(string))
+		if b, _ := json.Marshal(item); strings.Contains(string(b), "s3cret-pw") {
+			t.Errorf("a secret in %s", b)
+		}
+	}
+	if strings.Join(kinds, ",") != "started,output,events,log,exited,end" {
+		t.Errorf("items %v", kinds)
+	}
+	if len(signalled) != 1 || signalled[0] != -4242 {
+		t.Errorf("a cancel that came first stops the playbook once started: %v", signalled)
+	}
+	for !func() bool { r.mu.Lock(); defer r.mu.Unlock(); return !r.jobs[31].running }() {
+		time.Sleep(5 * time.Millisecond)
+	}
+	send(t, conn, socket.Message{"t": "ack", "jobId": 31, "seq": 6})
+	for func() bool { r.mu.Lock(); defer r.mu.Unlock(); return r.jobs[31] != nil }() {
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// TestRunJobAckedFirst checks a job whose items were all acked before its run let go: removed
+// once its run ends.
+func TestRunJobAckedFirst(t *testing.T) {
+	env(t)
+	t.Setenv("RTE_FILES", "local")
+	wasRun := runPlaybook
+	defer func() { runPlaybook = wasRun }()
+	release := make(chan struct{})
+	runPlaybook = func(j ansible.Job, sec ansible.Secrets, io ansible.IO) {
+		io.End(1, "stdout", "success", "ok", map[string]any{})
+		<-release
+	}
+	r, c, conn, _ := connected(t)
+	send(t, conn, socket.Message{"t": "welcome"})
+	send(t, conn, socket.Message{"t": "run", "jobId": 32, "contract": socket.SocketContract, "sealed": sealed(t, 32, map[string]any{})})
+	c.next(t, "item")
+	send(t, conn, socket.Message{"t": "ack", "jobId": 32, "seq": 1})
+	time.Sleep(50 * time.Millisecond)
+	close(release)
+	for func() bool { r.mu.Lock(); defer r.mu.Unlock(); return r.jobs[32] != nil }() {
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// TestRunJobTransfer checks a job whose files the controller would send: ended, until this
+// Runner fetches files.
+func TestRunJobTransfer(t *testing.T) {
+	env(t)
+	_, c, conn, _ := connected(t)
+	send(t, conn, socket.Message{"t": "welcome"})
+	send(t, conn, socket.Message{"t": "run", "jobId": 33, "contract": socket.SocketContract, "sealed": sealed(t, 33, map[string]any{}),
+		"job": map[string]any{"lastOrder": 2}, "files": map[string]any{"playbooks": map[string]any{"hash": "x"}}})
+	item := c.next(t, "item")["item"].(map[string]any)
+	if item["kind"] != "end" || item["order"] != 3.0 || !strings.Contains(item["message"].(string), "RTE_FILES=local") {
+		t.Errorf("end %v", item)
+	}
+}
+
+// TestCancel checks the cancels: a job running signalled, its process group ; one ended left ; one
+// not handed over remembered, the oldest forgotten past a thousand ; a bad one ignored.
+func TestCancel(t *testing.T) {
+	env(t)
+	r := New()
+	var signalled []int
+	wasKill := kill
+	defer func() { kill = wasKill }()
+	kill = func(pid int, _ syscall.Signal) error { signalled = append(signalled, pid); return syscall.ESRCH }
+	r.jobs[1] = &job{spool: socket.OpenSpool(os.Getenv("RTE_SPOOL_PATH"), 1), running: true, pid: 77}
+	r.jobs[2] = &job{spool: socket.OpenSpool(os.Getenv("RTE_SPOOL_PATH"), 2), running: true}
+	r.jobs[3] = &job{spool: socket.OpenSpool(os.Getenv("RTE_SPOOL_PATH"), 3)}
+	for _, id := range []float64{1, 2, 3, 0} {
+		r.onCancel(socket.Message{"jobId": id})
+	}
+	if len(signalled) != 1 || signalled[0] != -77 || !r.jobs[1].abort || !r.jobs[2].abort || r.jobs[3].abort {
+		t.Errorf("signalled %v", signalled)
+	}
+	for i := 0; i < earlyCancelMax+1; i++ {
+		r.onCancel(socket.Message{"jobId": float64(100 + i)})
+	}
+	if len(r.cancels) != earlyCancelMax {
+		t.Errorf("%d cancels kept", len(r.cancels))
+	}
+	r.cancels[5000] = time.Now().Add(-time.Second)
+	r.mu.Lock()
+	r.start(&socket.Session{}, 5000, socket.Message{}, ansible.Secrets{})
+	stale := r.jobs[5000].abort
+	r.mu.Unlock()
+	if stale {
+		t.Error("a cancel past its minute does not hold")
+	}
+}
+
+// TestPaths checks a job's playbook folder and inventories, from its paths and local folders.
+func TestPaths(t *testing.T) {
+	env(t)
+	repos, local := t.TempDir(), t.TempDir()
+	t.Setenv("REPO_PATH", repos)
+	t.Setenv("ANSIBLE_PATH", local)
+	t.Setenv("INVENTORY_PATH", "/inv")
+	_ = os.MkdirAll(filepath.Join(repos, "withpb", "playbooks"), 0o700)
+	_ = os.MkdirAll(filepath.Join(repos, "plain"), 0o700)
+	for _, c := range []struct {
+		paths map[string]any
+		sub   string
+		want  string
+	}{
+		{map[string]any{}, "", local},
+		{map[string]any{}, "sub", filepath.Join(local, "sub")},
+		{map[string]any{"playbookRepo": "withpb"}, "", filepath.Join(repos, "withpb", "playbooks")},
+		{map[string]any{"playbookRepo": "plain"}, "", filepath.Join(repos, "plain")},
+		{map[string]any{"playbookRepo": "plain", "playbookRoot": true}, "x", filepath.Join(repos, "plain", "x")},
+	} {
+		if got, err := playbookDir(c.paths)(c.sub); err != nil || got != c.want {
+			t.Errorf("%v %s: %s %v", c.paths, c.sub, got, err)
+		}
+	}
+	for _, paths := range []map[string]any{{"playbookRepo": "gone", "playbookRoot": true}, {"playbookRepo": "../x", "playbookRoot": true}, {"playbookRepo": "../x"}} {
+		if _, err := playbookDir(paths)(""); err == nil {
+			t.Errorf("%v: no error", paths)
+		}
+	}
+	roots := inventoryRoots(map[string]any{"inventoryRepos": []any{"a", 1.0, "../b"}})
+	if len(roots) != 2 || roots[0].Dir != "/inv" || roots[1].Repository != "a" {
+		t.Errorf("roots %v", roots)
+	}
+	if len(extravarsOf(map[string]any{"b": 2.0})) != 1 || len(extravarsOf(`{"a":1}`)) != 1 || len(extravarsOf("null")) != 0 || len(extravarsOf("bad")) != 0 || len(extravarsOf(nil)) != 0 || asList("x") != nil {
+		t.Error("readers")
 	}
 }

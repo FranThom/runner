@@ -49,9 +49,9 @@ type Tail struct {
 //	The tail ; Stop ends it.
 func Start(file, dir string, write func([]map[string]any)) *Tail {
 	t := &Tail{file: file, dir: dir, write: write, stop: make(chan struct{}), done: make(chan struct{})}
+	ticker := time.NewTicker(Every)
 	go func() {
 		defer close(t.done)
-		ticker := time.NewTicker(Every)
 		defer ticker.Stop()
 		for {
 			select {

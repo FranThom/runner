@@ -18,7 +18,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ansibleforms/runner/internal/ansible"
 	"github.com/ansibleforms/runner/internal/logger"
+	"github.com/ansibleforms/runner/internal/plugins"
 	"github.com/ansibleforms/runner/internal/runner"
 	"github.com/ansibleforms/runner/internal/settings"
 	"github.com/ansibleforms/runner/internal/shutdown"
@@ -171,13 +173,26 @@ func run() int {
 		return 1
 	}
 
-	// step 2 : the jobs an earlier start left, their items to be sent again
+	// step 2 : the callback plugins every run loads, in a folder of their own
+	pluginsDir, err := os.MkdirTemp("", "af_callback_plugins_")
+	if err == nil {
+		err = plugins.Write(pluginsDir)
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Runner: its callback plugins cannot be written (%v) ; refusing to start\n", err)
+		return 1
+	}
+	ansible.PluginsDir = pluginsDir
+	removePlugins := func() error { return os.RemoveAll(pluginsDir) }
+	shutdown.OnShutdown("plugins", removePlugins)
+
+	// step 3 : the jobs an earlier start left, their items to be sent again
 	r := runner.New()
 	if err := r.ResumeSpools(); err != nil {
 		logger.Error("Runner: the spools of an earlier start cannot be read: %v", err)
 	}
 
-	// step 3 : its probes : alive, and ready once the controller welcomed it (outbound)
+	// step 4 : its probes : alive, and ready once the controller welcomed it (outbound)
 	server := &http.Server{
 		Addr:              net.JoinHostPort(settings.ListenHost(), strconv.Itoa(settings.Port())),
 		Handler:           probes(r.IsWelcomed),
@@ -191,7 +206,7 @@ func run() int {
 	shutdown.OnShutdown("listener", server.Close)
 	logger.Notice("Runner '%s' %s starting, %s", settings.Name(), version.App, settings.Mode())
 
-	// step 4 : its health every 20 seconds, and the controller's socket
+	// step 5 : its health every 20 seconds, and the controller's socket
 	ticker, done := time.NewTicker(healthEvery), stopped
 	go func() {
 		for {
@@ -220,6 +235,7 @@ func run() int {
 	// released (in the tests only) : what it started stops, its dial last
 	ticker.Stop()
 	_ = server.Close()
+	_ = removePlugins()
 	if dialer != nil {
 		_ = dialer.Stop()
 		<-dialer.Done()

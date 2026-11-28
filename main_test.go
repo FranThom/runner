@@ -247,6 +247,15 @@ func TestRunBadControllerURL(t *testing.T) {
 	}
 }
 
+// TestRunNoPlugins checks run refuses to start when it cannot write its callback plugins.
+func TestRunNoPlugins(t *testing.T) {
+	runEnv(t, "inbound")
+	t.Setenv("TMPDIR", filepath.Join(t.TempDir(), "missing"))
+	if code, _, errs := output(t, "run"); code != 1 || !strings.Contains(errs, "callback plugins") {
+		t.Errorf("exit %d, %q", code, errs)
+	}
+}
+
 // TestRunUnreadableSpools checks run says it cannot read the spools of an earlier start, and
 // still runs.
 func TestRunUnreadableSpools(t *testing.T) {

@@ -104,6 +104,20 @@ func TestHTTPSAndMetrics(t *testing.T) {
 	}
 }
 
+// TestRunSettings checks PROCESS_MAX_BUFFER and MASK_EXTRAVARS_REGEX, and their defaults.
+func TestRunSettings(t *testing.T) {
+	t.Setenv("PROCESS_MAX_BUFFER", "")
+	t.Setenv("MASK_EXTRAVARS_REGEX", "")
+	if ProcessMaxBuffer() != 50*1024*1024 || MaskRegex() != "password|secret|token" {
+		t.Error("defaults")
+	}
+	t.Setenv("PROCESS_MAX_BUFFER", "1024")
+	t.Setenv("MASK_EXTRAVARS_REGEX", "pin")
+	if ProcessMaxBuffer() != 1024 || MaskRegex() != "pin" {
+		t.Error("set")
+	}
+}
+
 // TestParse checks the tunable settings are read as the controller reads them.
 func TestParse(t *testing.T) {
 	max, files := Tunables[0], Tunables[2]

@@ -224,6 +224,33 @@ func HTTPSKey() string { return pathOr("HTTPS_KEY", filepath.Join("certificates"
 //	The token.
 func MetricsToken() string { return os.Getenv("METRICS_TOKEN") }
 
+// ─── a playbook's run ─────────────────────────────────────────────────────────
+
+// ProcessMaxBuffer is the most of a playbook's stream stored (PROCESS_MAX_BUFFER), 50 MiB by
+// default.
+//
+// Returns:
+//
+//	The bytes.
+func ProcessMaxBuffer() int {
+	if n, err := strconv.Atoi(strings.TrimSpace(os.Getenv("PROCESS_MAX_BUFFER"))); err == nil && n > 0 {
+		return n
+	}
+	return 50 * 1024 * 1024
+}
+
+// MaskRegex is the keys whose values the events plugin masks (MASK_EXTRAVARS_REGEX).
+//
+// Returns:
+//
+//	The pattern.
+func MaskRegex() string {
+	if v := os.Getenv("MASK_EXTRAVARS_REGEX"); v != "" {
+		return v
+	}
+	return "password|secret|token"
+}
+
 // ─── the settings the controller may also set ─────────────────────────────────
 
 // Tunable is a setting the controller's Runner page may set over the environment's: its key in

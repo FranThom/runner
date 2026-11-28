@@ -11,18 +11,25 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
+	"fmt"
 	"math"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"runtime"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
+	"github.com/ansibleforms/runner/internal/ansible"
 	"github.com/ansibleforms/runner/internal/logger"
+	"github.com/ansibleforms/runner/internal/mask"
+	"github.com/ansibleforms/runner/internal/output"
 	"github.com/ansibleforms/runner/internal/settings"
 	"github.com/ansibleforms/runner/internal/shutdown"
 	"github.com/ansibleforms/runner/internal/socket"
@@ -39,6 +46,16 @@ var (
 	loadavg = "/proc/loadavg"
 	// ansibleCommand is the command that says ansible-core's version.
 	ansibleCommand = []string{"ansible-playbook", "--version"}
+	// runPlaybook runs a job's playbook.
+	runPlaybook = ansible.Run
+	// kill signals a process group.
+	kill = syscall.Kill
+)
+
+// A cancel that comes before its job is kept a minute, a thousand at most.
+const (
+	earlyCancelFor = time.Minute
+	earlyCancelMax = 1000
 )
 
 // ─── its state ────────────────────────────────────────────────────────────────
@@ -47,6 +64,11 @@ var (
 type job struct {
 	spool   *socket.Spool
 	running bool
+	// abort tells it was cancelled ; pid is its playbook's process while it runs.
+	abort bool
+	pid   int
+	// mask masks its secrets in what it sends.
+	mask *mask.Job
 }
 
 // Runner is the Runner's state: its socket to the controller, the jobs it holds, and the settings
@@ -61,6 +83,8 @@ type Runner struct {
 	env            map[string]any
 	// ansible is ansible-core's version, read once at the start ; empty when it is not there.
 	ansible string
+	// cancels are the cancels of jobs not handed over yet, until when they hold.
+	cancels map[int64]time.Time
 }
 
 // New makes a Runner holding no job: its environment's settings read, ansible-core's version too.
@@ -70,7 +94,7 @@ type Runner struct {
 //	The Runner.
 func New() *Runner {
 	env, _ := settings.FromEnv()
-	return &Runner{jobs: map[int64]*job{}, fromController: map[string]any{}, env: env, ansible: ansibleVersion()}
+	return &Runner{jobs: map[int64]*job{}, fromController: map[string]any{}, env: env, ansible: ansibleVersion(), cancels: map[int64]time.Time{}}
 }
 
 // ansibleVersion reads ansible-core's version as the controller's own Runner does: the version in
@@ -422,6 +446,8 @@ func (r *Runner) Handle(s *socket.Session, msg socket.Message) {
 		r.onSettings(msg)
 	case "run":
 		r.onRun(s, msg)
+	case "cancel":
+		r.onCancel(msg)
 	case "ack":
 		r.onAck(msg)
 	}
@@ -451,8 +477,8 @@ func (r *Runner) onWelcome(msg socket.Message) {
 }
 
 // onRun takes a job the controller hands over, checked as the controller's own Runner checks it:
-// its id, its contract, a job it runs already (claimed again), a Runner that stops or is full.
-// It runs no playbook yet: it refuses the job and says so. The caller holds the lock.
+// its id, its contract, a job it runs already (claimed again), a Runner that stops or is full,
+// secrets that do not open ; then claims it and runs it. The caller holds the lock.
 //
 // Args:
 //
@@ -475,8 +501,301 @@ func (r *Runner) onRun(s *socket.Session, msg socket.Message) {
 	case r.maxJobs() > 0 && len(r.running()) >= r.maxJobs():
 		refuse("this runner runs "+strconv.Itoa(len(r.running()))+" jobs already (RTE_MAX_JOBS)", true)
 	default:
-		refuse("this runner does not run playbooks yet", false)
+		var sec ansible.Secrets
+		if err := socket.OpenJobSecrets(msg["sealed"], settings.Token(), id, &sec); err != nil {
+			refuse(err.Error(), false)
+			return
+		}
+		r.start(s, id, msg, sec)
 	}
+}
+
+// start takes a job: its entry (its spool kept when it has one), a cancel that came first, its
+// claim, and its run in the background. The caller holds the lock.
+//
+// Args:
+//
+//	s: the socket it came on.
+//	id: the job.
+//	msg: the run message.
+//	sec: its secrets.
+func (r *Runner) start(s *socket.Session, id int64, msg socket.Message, sec ansible.Secrets) {
+	j := r.jobs[id]
+	if j == nil {
+		j = &job{spool: socket.OpenSpool(settings.SpoolDir(), id)}
+		r.jobs[id] = j
+	}
+	j.running, j.abort, j.pid, j.mask = true, false, 0, &mask.Job{}
+	if until, ok := r.cancels[id]; ok {
+		delete(r.cancels, id)
+		if time.Now().Before(until) {
+			j.abort = true
+			logger.Notice("Runner: job %d was cancelled before it arrived: stopping it at once", id)
+		}
+	}
+	s.Send(socket.Message{"t": "claimed", "jobId": id})
+	logger.Notice("Runner: running job %d", id)
+	spec, _ := msg["job"].(map[string]any)
+	paths, _ := msg["paths"].(map[string]any)
+	files, _ := msg["files"].(map[string]any)
+	pj := ansible.Job{ID: id, Extravars: extravarsOf(spec["extravars"]), LastOrder: asInt(spec["lastOrder"]), Mask: j.mask,
+		PlaybookDir: playbookDir(paths), InventoryRoots: inventoryRoots(paths)}
+	io := &jobIO{r: r, id: id}
+	transfer := r.effective()["files"] == "transfer" && (files["playbooks"] != nil || len(asList(files["inventories"])) > 0)
+	go func() {
+		if transfer {
+			io.End(pj.LastOrder+1, "stderr", "failed", "[ERROR]: this runner cannot fetch a job's files yet: set RTE_FILES=local and mount the playbooks", map[string]any{})
+		} else {
+			runPlaybook(pj, sec, io)
+		}
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		j.running = false
+		if j.spool.Done() {
+			j.spool.Remove()
+			delete(r.jobs, id)
+		}
+	}()
+}
+
+// extravarsOf reads a job's extra vars: an object, or its JSON text.
+//
+// Args:
+//
+//	v: the value.
+//
+// Returns:
+//
+//	The extra vars, empty when there are none.
+func extravarsOf(v any) map[string]any {
+	if m, ok := v.(map[string]any); ok {
+		return m
+	}
+	out := map[string]any{}
+	if s, ok := v.(string); ok {
+		_ = json.Unmarshal([]byte(s), &out)
+		if out == nil {
+			out = map[string]any{}
+		}
+	}
+	return out
+}
+
+// asList reads a JSON array.
+//
+// Args:
+//
+//	v: the value.
+//
+// Returns:
+//
+//	Its items, none when it is no array.
+func asList(v any) []any {
+	l, _ := v.([]any)
+	return l
+}
+
+// playbookDir resolves a job's playbook folder from its paths, as the controller's own Runner does
+// with local files: its repository's root (playbookRoot), else its repository's playbooks folder
+// when it has one, else the repository, else ANSIBLE_PATH ; the sub folder under it.
+//
+// Args:
+//
+//	paths: the run message's paths ({ playbookRepo, inventoryRepos, playbookRoot }).
+//
+// Returns:
+//
+//	The resolver.
+func playbookDir(paths map[string]any) func(string) (string, error) {
+	return func(sub string) (string, error) {
+		repo, _ := paths["playbookRepo"].(string)
+		var root string
+		if b, _ := paths["playbookRoot"].(bool); b {
+			folder, err := ansible.RepoFolder(settings.RepoPath(), repo)
+			if err != nil || !exists(folder) {
+				return "", fmt.Errorf("playbookRepository '%s' is not a repository used for playbooks", repo)
+			}
+			root = folder
+		} else if repo != "" {
+			folder, err := ansible.RepoFolder(settings.RepoPath(), repo)
+			if err != nil {
+				return "", err
+			}
+			root = folder
+			if exists(filepath.Join(folder, "playbooks")) {
+				root = filepath.Join(folder, "playbooks")
+			}
+		} else {
+			root = settings.AnsiblePath()
+		}
+		if sub != "" {
+			root = filepath.Join(root, sub)
+		}
+		return root, nil
+	}
+}
+
+// exists tells whether a path exists.
+//
+// Args:
+//
+//	p: the path.
+//
+// Returns:
+//
+//	True when it does.
+func exists(p string) bool {
+	_, err := os.Stat(p)
+	return err == nil
+}
+
+// inventoryRoots are the folders a job's inventories are in: the local inventories folder, then
+// each repository its paths name for inventories.
+//
+// Args:
+//
+//	paths: the run message's paths.
+//
+// Returns:
+//
+//	The folders.
+func inventoryRoots(paths map[string]any) []ansible.Root {
+	roots := []ansible.Root{{Dir: settings.InventoryPath()}}
+	for _, v := range asList(paths["inventoryRepos"]) {
+		if name, ok := v.(string); ok && ansible.ValidRepoName(name) {
+			roots = append(roots, ansible.Root{Repository: name, Dir: filepath.Join(settings.RepoPath(), name)})
+		}
+	}
+	return roots
+}
+
+// onCancel stops a job: its playbook's process group signalled at once ; a job not handed over
+// yet remembered a minute, a job ended left as it is. The caller holds the lock.
+//
+// Args:
+//
+//	msg: { jobId }.
+func (r *Runner) onCancel(msg socket.Message) {
+	id := asInt(msg["jobId"])
+	if id <= 0 {
+		return
+	}
+	j := r.jobs[id]
+	if j == nil {
+		if len(r.cancels) >= earlyCancelMax {
+			var oldest int64
+			for k, until := range r.cancels {
+				if oldest == 0 || until.Before(r.cancels[oldest]) {
+					oldest = k
+				}
+			}
+			delete(r.cancels, oldest)
+		}
+		r.cancels[id] = time.Now().Add(earlyCancelFor)
+		return
+	}
+	if !j.running {
+		return
+	}
+	j.abort = true
+	if j.pid > 0 {
+		if err := kill(-j.pid, syscall.SIGTERM); err != nil {
+			logger.Debug("Runner: could not signal job %d: %v", id, err)
+		}
+	}
+}
+
+// ─── a job's items ────────────────────────────────────────────────────────────
+
+// jobIO turns what a run does into its job's items, their secrets masked.
+type jobIO struct {
+	r  *Runner
+	id int64
+}
+
+// emit adds an item to the job's spool and sends it.
+//
+// Args:
+//
+//	item: { kind, ... }.
+func (o *jobIO) emit(item socket.Item) {
+	o.r.mu.Lock()
+	defer o.r.mu.Unlock()
+	if j := o.r.jobs[o.id]; j != nil {
+		j.spool.Append(item)
+		o.r.pump(o.id)
+	}
+}
+
+// masker is the job's mask.
+//
+// Returns:
+//
+//	The mask.
+func (o *jobIO) masker() *mask.Job {
+	o.r.mu.Lock()
+	defer o.r.mu.Unlock()
+	return o.r.jobs[o.id].mask
+}
+
+// Output sends an output record.
+func (o *jobIO) Output(rec output.Record) {
+	o.emit(socket.Item{"kind": "output", "record": map[string]any{"output": o.masker().Text(rec.Output), "output_type": rec.Stream, "job_id": o.id, "order": rec.Order}})
+}
+
+// Events sends a batch of events.
+func (o *jobIO) Events(batch []map[string]any) {
+	masked := make([]any, len(batch))
+	for i, e := range batch {
+		masked[i] = o.masker().Deep(e)
+	}
+	o.emit(socket.Item{"kind": "events", "events": masked})
+}
+
+// Log sends the job's log file.
+func (o *jobIO) Log(content string) {
+	o.emit(socket.Item{"kind": "log", "content": o.masker().Text(content)})
+}
+
+// Started says the playbook started.
+func (o *jobIO) Started(pid int) {
+	o.r.mu.Lock()
+	j := o.r.jobs[o.id]
+	j.pid = pid
+	abort := j.abort
+	o.r.mu.Unlock()
+	o.emit(socket.Item{"kind": "started", "pid": pid, "host": settings.NodeID()})
+	// a cancel that came before it started : stopped at once
+	if abort {
+		_ = kill(-pid, syscall.SIGTERM)
+	}
+}
+
+// Exited says the playbook ended.
+func (o *jobIO) Exited() {
+	o.r.mu.Lock()
+	o.r.jobs[o.id].pid = 0
+	o.r.mu.Unlock()
+	o.emit(socket.Item{"kind": "exited"})
+}
+
+// End ends the job.
+func (o *jobIO) End(order int64, stream, status, message string, artifacts map[string]any) {
+	o.emit(socket.Item{"kind": "end", "order": order, "stream": stream, "status": status, "message": o.masker().Text(message), "artifacts": artifacts})
+}
+
+// AbortRequested tells whether the job was cancelled.
+func (o *jobIO) AbortRequested() bool {
+	o.r.mu.Lock()
+	defer o.r.mu.Unlock()
+	return o.r.jobs[o.id].abort
+}
+
+// ResetAbort clears the job's cancel.
+func (o *jobIO) ResetAbort() {
+	o.r.mu.Lock()
+	defer o.r.mu.Unlock()
+	o.r.jobs[o.id].abort = false
 }
 
 // toNumberText says a JSON value that should be a number.
