@@ -10,7 +10,7 @@ It joins the controller and runs each job it is handed in a container of its own
 ```bash
 docker run -d --name af-runner \
   -e CONTROLLER_URL=https://forms.example.com -e RTE_TOKEN=<at least 16 characters> \
-  -e RTE_JOIN_TOKEN=<a join token from Connections > Runners> \
+  -e RTE_JOIN_TOKEN=<a join token, made with the controller's API> \
   -v /var/run/docker.sock:/var/run/docker.sock --group-add <the socket's group id> \
   -v af-runner:/app/dist/persistent ghcr.io/ansibleforms/ansibleforms-rte-runner
 ```
@@ -38,7 +38,7 @@ In that container the Runner's own binary runs the playbook with the image's ans
 events and end as numbered lines, which the Runner reads as the container's logs and sends to the controller.
 Nothing is shared on the network or on a disk between the Runner and its jobs, and an abort stops the container.
 
-A Runner meets the controller in one of two modes (`RTE_MODE`):
+A Runner meets the controller in one of two modes (`RTE_MODE`, `outbound` by default):
 
 | Mode | How it joins |
 |---|---|

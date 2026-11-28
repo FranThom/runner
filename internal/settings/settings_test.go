@@ -43,7 +43,7 @@ func TestWhoItIs(t *testing.T) {
 	was := hostname
 	defer func() { hostname = was }()
 	hostname = func() (string, error) { return "box", nil }
-	if Mode() != "" || Port() != 8000 || ListenHost() != "0.0.0.0" || NodeID() != "rte-box-8000" || Name() != "rte-box-8000" {
+	if Mode() != "outbound" || Port() != 8000 || ListenHost() != "0.0.0.0" || NodeID() != "rte-box-8000" || Name() != "rte-box-8000" {
 		t.Errorf("mode %q port %d host %s node %s name %s", Mode(), Port(), ListenHost(), NodeID(), Name())
 	}
 	t.Setenv("RTE_MODE", " Outbound ")
@@ -163,8 +163,8 @@ func TestFromEnv(t *testing.T) {
 // TestProblems checks what keeps it from starting, mode by mode.
 func TestProblems(t *testing.T) {
 	clear(t)
-	if p := Problems(); len(p) != 2 || !strings.Contains(p[0], "database mode") {
-		t.Errorf("no mode, no token: %v", p)
+	if p := Problems(); len(p) != 2 || !strings.Contains(p[0], "CONTROLLER_URL") {
+		t.Errorf("no mode (outbound), no address, no token: %v", p)
 	}
 	t.Setenv("RTE_TOKEN", "token-0123456789abcdef")
 	t.Setenv("RTE_MODE", "database")

@@ -80,12 +80,17 @@ func RepoPath() string { return pathOr("REPO_PATH", "repositories") }
 // dials it. The controller's own Runner also has a database mode ; this one has not.
 var Modes = []string{"outbound", "inbound"}
 
-// Mode is how it meets the controller (RTE_MODE), lower case.
+// Mode is how it meets the controller (RTE_MODE), lower case : outbound when it is not set.
 //
 // Returns:
 //
-//	The mode as it is set ; Problems says when it is none of Modes.
-func Mode() string { return strings.ToLower(strings.TrimSpace(os.Getenv("RTE_MODE"))) }
+//	The mode as it is set, else outbound ; Problems says when it is none of Modes.
+func Mode() string {
+	if m := strings.ToLower(strings.TrimSpace(os.Getenv("RTE_MODE"))); m != "" {
+		return m
+	}
+	return "outbound"
+}
 
 // Port is the port it listens on: its probes, and the controller's socket in inbound mode (PORT,
 // 8000 by default).
@@ -476,7 +481,7 @@ func Problems() []string {
 		if ControllerURL() != "" && URL() == "" {
 			problems = append(problems, "set RTE_URL, its own address the controller dials")
 		}
-	case "database", "":
+	case "database":
 		problems = append(problems, "set RTE_MODE to outbound or inbound: the database mode is the controller's own Runner's, until 8.0")
 	default:
 		problems = append(problems, fmt.Sprintf("RTE_MODE=%q is not a mode: set outbound or inbound", Mode()))
