@@ -1,0 +1,35 @@
+name: Contract
+
+# Every week, and by hand : the socket contract this Runner speaks is still the one of the
+# controller's latest release (ansibleforms/ansibleforms server/src/rte/socket/protocol.js). When it
+# is not, the test fails and says so : a Runner that speaks the new contract must be released.
+
+on:
+  schedule:
+    - cron: '17 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  contract:
+    name: Contract
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: The controller's latest release
+        id: latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: echo "tag=$(gh release view --repo ansibleforms/ansibleforms --json tagName --jq .tagName)" >> "$GITHUB_OUTPUT"
+      - name: The contract is the controller's
+        env:
+          TAG: ${{ steps.latest.outputs.tag }}
+        run: |
+          set -euo pipefail
+          curl -fsSL "https://raw.githubusercontent.com/ansibleforms/ansibleforms/${TAG}/server/src/rte/socket/protocol.js" -o "$RUNNER_TEMP/protocol.js"
+          CONTROLLER_PROTOCOL_FILE="$RUNNER_TEMP/protocol.js" go test -run TestContractIsTheController -v ./internal/socket/
