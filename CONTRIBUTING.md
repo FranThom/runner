@@ -53,7 +53,7 @@ On Docker, with a static binary: `CGO_ENABLED=0 go build -o /tmp/runner .`, then
 `AF_RUNNER_BINARY=/tmp/runner RTE_IMAGE=ghcr.io/ansibleforms/ansibleforms-rte-core:7 go test -tags integration ./internal/engine/docker`.
 On Kubernetes, see the Playbook (kubernetes) job of `.github/workflows/ci.yml`: it applies `deploy/kubernetes-rbac.yaml` and runs as that service account.
 
-To try it against a controller, run the image as the README shows, with a join token made in Connections > Runners.
+To try it against a controller, run the image as the README shows, with a join token made with the controller's API (`POST /api/v2/runner/jointoken`).
 
 ---
 
