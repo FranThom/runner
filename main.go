@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/ansibleforms/runner/internal/ansible"
+	"github.com/ansibleforms/runner/internal/files"
 	"github.com/ansibleforms/runner/internal/logger"
 	"github.com/ansibleforms/runner/internal/plugins"
 	"github.com/ansibleforms/runner/internal/runner"
@@ -186,8 +187,15 @@ func run() int {
 	removePlugins := func() error { return os.RemoveAll(pluginsDir) }
 	shutdown.OnShutdown("plugins", removePlugins)
 
-	// step 3 : the jobs an earlier start left, their items to be sent again
+	// step 3 : the cache of the jobs' files, and the jobs an earlier start left, their items to
+	// be sent again
 	r := runner.New()
+	cache, err := files.New(settings.CacheDir(), r.CacheBytes(), settings.NodeID())
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Runner: its files cache %s cannot be made (%v) ; refusing to start\n", settings.CacheDir(), err)
+		return 1
+	}
+	r.SetCache(cache)
 	if err := r.ResumeSpools(); err != nil {
 		logger.Error("Runner: the spools of an earlier start cannot be read: %v", err)
 	}

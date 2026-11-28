@@ -127,6 +127,7 @@ func runEnv(t *testing.T, mode string) int {
 		t.Setenv("CONTROLLER_URL", "http://127.0.0.1:1")
 	}
 	t.Setenv("RTE_SPOOL_PATH", filepath.Join(t.TempDir(), "spool"))
+	t.Setenv("RTE_CACHE_PATH", filepath.Join(t.TempDir(), "files"))
 	// a fake ansible-playbook, first on the PATH : its version at once, as where ansible is not
 	bin := t.TempDir()
 	_ = os.WriteFile(filepath.Join(bin, "ansible-playbook"), []byte("#!/bin/sh\necho 'ansible-playbook [core 2.18.1]'\n"), 0o755)
@@ -243,6 +244,17 @@ func TestRunBadControllerURL(t *testing.T) {
 	runEnv(t, "outbound")
 	t.Setenv("CONTROLLER_URL", "ftp://forms.example.com")
 	if code, _, errs := output(t, "run"); code != 1 || !strings.Contains(errs, "refusing to start") {
+		t.Errorf("exit %d, %q", code, errs)
+	}
+}
+
+// TestRunNoCache checks run refuses to start when it cannot make its files cache.
+func TestRunNoCache(t *testing.T) {
+	runEnv(t, "inbound")
+	file := filepath.Join(t.TempDir(), "a-file")
+	_ = os.WriteFile(file, nil, 0o600)
+	t.Setenv("RTE_CACHE_PATH", filepath.Join(file, "files"))
+	if code, _, errs := output(t, "run"); code != 1 || !strings.Contains(errs, "files cache") {
 		t.Errorf("exit %d, %q", code, errs)
 	}
 }

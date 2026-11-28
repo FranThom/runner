@@ -1,7 +1,11 @@
 package runner
 
 import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -15,6 +19,7 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/ansibleforms/runner/internal/ansible"
+	"github.com/ansibleforms/runner/internal/files"
 	"github.com/ansibleforms/runner/internal/output"
 	"github.com/ansibleforms/runner/internal/socket"
 )
@@ -536,17 +541,138 @@ func TestRunJobAckedFirst(t *testing.T) {
 	}
 }
 
-// TestRunJobTransfer checks a job whose files the controller would send: ended, until this
-// Runner fetches files.
-func TestRunJobTransfer(t *testing.T) {
+// bundle makes a tar.gz of one file.
+//
+// Args:
+//
+//	name: the file's name.
+//	body: its content.
+//
+// Returns:
+//
+//	The bundle, base64.
+func bundle(name, body string) string {
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gz)
+	_ = tw.WriteHeader(&tar.Header{Name: name, Mode: 0o644, Size: int64(len(body)), Typeflag: tar.TypeReg})
+	_, _ = tw.Write([]byte(body))
+	_ = tw.Close()
+	_ = gz.Close()
+	return base64.StdEncoding.EncodeToString(buf.Bytes())
+}
+
+// TestRunJobFiles checks a job whose files the controller sends: fetched by their hash, unpacked
+// into its folder, its playbook's folder and inventories those ; its folder released once it ran.
+func TestRunJobFiles(t *testing.T) {
 	env(t)
-	_, c, conn, _ := connected(t)
+	t.Setenv("RTE_CACHE_PATH", filepath.Join(t.TempDir(), "files"))
+	wasRun := runPlaybook
+	defer func() { runPlaybook = wasRun }()
+	got := make(chan string, 3)
+	runPlaybook = func(j ansible.Job, sec ansible.Secrets, io ansible.IO) {
+		dir, _ := j.PlaybookDir("")
+		pb, _ := os.ReadFile(filepath.Join(dir, "site.yml"))
+		inv, _ := os.ReadFile(filepath.Join(j.InventoryRoots[0].Dir, "hosts"))
+		got <- string(pb) + "|" + string(inv) + "|" + j.InventoryRoots[0].Repository
+		io.End(1, "stdout", "success", "ok", map[string]any{})
+	}
+	r, c, conn, _ := connected(t)
+	cache, err := files.New(os.Getenv("RTE_CACHE_PATH"), r.CacheBytes(), "rte-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.SetCache(cache)
 	send(t, conn, socket.Message{"t": "welcome"})
-	send(t, conn, socket.Message{"t": "run", "jobId": 33, "contract": socket.SocketContract, "sealed": sealed(t, 33, map[string]any{}),
-		"job": map[string]any{"lastOrder": 2}, "files": map[string]any{"playbooks": map[string]any{"hash": "x"}}})
-	item := c.next(t, "item")["item"].(map[string]any)
-	if item["kind"] != "end" || item["order"] != 3.0 || !strings.Contains(item["message"].(string), "RTE_FILES=local") {
-		t.Errorf("end %v", item)
+	pbHash, invHash := strings.Repeat("a", 64), strings.Repeat("b", 64)
+	send(t, conn, socket.Message{"t": "run", "jobId": 40, "contract": socket.SocketContract, "sealed": sealed(t, 40, map[string]any{}),
+		"files": map[string]any{"playbooks": map[string]any{"hash": pbHash}, "inventories": []any{map[string]any{"repository": "inv", "hash": invHash}}}})
+	for i := 0; i < 2; i++ {
+		f := c.next(t, "fetch")
+		h := f["hash"].(string)
+		data := bundle("site.yml", "- hosts: all")
+		if h == invHash {
+			data = bundle("hosts", "web1")
+		}
+		send(t, conn, socket.Message{"t": "file", "hash": h, "data": data, "last": true})
+	}
+	if v := <-got; v != "- hosts: all|web1|inv" {
+		t.Errorf("run saw %q", v)
+	}
+	c.next(t, "item")
+	jobs, _ := os.ReadDir(filepath.Join(os.Getenv("RTE_CACHE_PATH"), "jobs", "rte-test"))
+	for i := 0; i < 100 && len(jobs) > 1; i++ {
+		time.Sleep(10 * time.Millisecond)
+		jobs, _ = os.ReadDir(filepath.Join(os.Getenv("RTE_CACHE_PATH"), "jobs", "rte-test"))
+	}
+	if len(jobs) != 1 || jobs[0].Name() != ".alive" {
+		t.Errorf("job folders left %v", jobs)
+	}
+	send(t, conn, socket.Message{"t": "settings", "settings": map[string]any{"cacheMb": 0}})
+	c.next(t, "health")
+	r.SendHealth()
+	if cache.UsedBytes() != 0 {
+		t.Errorf("a cache of no size keeps nothing: %d", cache.UsedBytes())
+	}
+}
+
+// TestRunJobFilesFail checks the jobs whose files cannot be had: no cache, a folder that cannot be
+// made, playbooks or an inventory that do not arrive ; each ended with its error ; and a transfer
+// failed when the socket goes.
+func TestRunJobFilesFail(t *testing.T) {
+	env(t)
+	r, c, conn, _ := connected(t)
+	send(t, conn, socket.Message{"t": "welcome"})
+	run := func(id int64, files map[string]any) socket.Message {
+		send(t, conn, socket.Message{"t": "run", "jobId": id, "contract": socket.SocketContract, "sealed": sealed(t, id, map[string]any{}), "job": map[string]any{"lastOrder": 2}, "files": files})
+		return nil
+	}
+	end := func() string {
+		item := c.next(t, "item")["item"].(map[string]any)
+		if item["kind"] != "end" || item["order"] != 3.0 {
+			t.Errorf("end %v", item)
+		}
+		return item["message"].(string)
+	}
+	run(41, map[string]any{"playbooks": map[string]any{"hash": "x"}})
+	if m := end(); !strings.Contains(m, "no cache") {
+		t.Errorf("no cache: %s", m)
+	}
+	dir := t.TempDir()
+	cache, _ := files.New(filepath.Join(dir, "files"), 1<<20, "rte-test")
+	r.SetCache(cache)
+	run(42, map[string]any{"playbooks": map[string]any{"hash": "x"}})
+	if m := end(); !strings.Contains(m, "not a bundle hash") {
+		t.Errorf("bad hash: %s", m)
+	}
+	run(43, map[string]any{"inventories": []any{map[string]any{"hash": "y"}}})
+	if m := end(); !strings.Contains(m, "not a bundle hash") {
+		t.Errorf("bad inventory hash: %s", m)
+	}
+	_ = os.RemoveAll(filepath.Join(dir, "files", "jobs"))
+	_ = os.WriteFile(filepath.Join(dir, "files", "jobs"), nil, 0o600)
+	run(44, map[string]any{"playbooks": map[string]any{"hash": strings.Repeat("c", 64)}})
+	if m := end(); m == "" {
+		t.Error("no job folder")
+	}
+	_ = os.Remove(filepath.Join(dir, "files", "jobs"))
+	run(45, map[string]any{"playbooks": map[string]any{"hash": strings.Repeat("d", 64)}})
+	c.next(t, "fetch")
+	_ = conn.Close(websocket.StatusNormalClosure, "bye")
+	// the Runner dials again ; welcomed, it sends the job's end
+	again := <-c.conn
+	c.next(t, "hello")
+	send(t, again, socket.Message{"t": "welcome"})
+	// every job's items not acked come again: job 45's end among them
+	for {
+		m := c.next(t, "item")
+		if m["jobId"] != 45.0 {
+			continue
+		}
+		if msg := m["item"].(map[string]any)["message"].(string); !strings.Contains(msg, "closed while the job's files came") {
+			t.Errorf("socket gone: %s", msg)
+		}
+		break
 	}
 }
 
@@ -604,14 +730,20 @@ func TestPaths(t *testing.T) {
 		{map[string]any{"playbookRepo": "plain"}, "", filepath.Join(repos, "plain")},
 		{map[string]any{"playbookRepo": "plain", "playbookRoot": true}, "x", filepath.Join(repos, "plain", "x")},
 	} {
-		if got, err := playbookDir(c.paths)(c.sub); err != nil || got != c.want {
+		if got, err := playbookDir(c.paths, "", false)(c.sub); err != nil || got != c.want {
 			t.Errorf("%v %s: %s %v", c.paths, c.sub, got, err)
 		}
 	}
 	for _, paths := range []map[string]any{{"playbookRepo": "gone", "playbookRoot": true}, {"playbookRepo": "../x", "playbookRoot": true}, {"playbookRepo": "../x"}} {
-		if _, err := playbookDir(paths)(""); err == nil {
+		if _, err := playbookDir(paths, "", false)(""); err == nil {
 			t.Errorf("%v: no error", paths)
 		}
+	}
+	if got, _ := playbookDir(map[string]any{"playbookRepo": "plain", "playbookRoot": true}, "/sent", true)("s"); got != "/sent/s" {
+		t.Errorf("the playbooks sent: %s", got)
+	}
+	if _, err := playbookDir(map[string]any{"playbookRepo": "plain", "playbookRoot": true}, "", true)(""); err == nil {
+		t.Error("a repository's root, its files sent without playbooks")
 	}
 	roots := inventoryRoots(map[string]any{"inventoryRepos": []any{"a", 1.0, "../b"}})
 	if len(roots) != 2 || roots[0].Dir != "/inv" || roots[1].Repository != "a" {

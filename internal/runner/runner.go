@@ -12,6 +12,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -27,6 +28,7 @@ import (
 	"time"
 
 	"github.com/ansibleforms/runner/internal/ansible"
+	"github.com/ansibleforms/runner/internal/files"
 	"github.com/ansibleforms/runner/internal/logger"
 	"github.com/ansibleforms/runner/internal/mask"
 	"github.com/ansibleforms/runner/internal/output"
@@ -85,6 +87,30 @@ type Runner struct {
 	ansible string
 	// cancels are the cancels of jobs not handed over yet, until when they hold.
 	cancels map[int64]time.Time
+	// cache keeps the files the controller sends for the jobs.
+	cache *files.Cache
+}
+
+// SetCache gives the Runner the cache of its jobs' files.
+//
+// Args:
+//
+//	c: the cache.
+func (r *Runner) SetCache(c *files.Cache) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.cache = c
+}
+
+// CacheBytes is the size the cache of the jobs' files may take, as the settings say it now.
+//
+// Returns:
+//
+//	The bytes.
+func (r *Runner) CacheBytes() int64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return int64(r.effective()["cacheMb"].(int)) * 1048576
 }
 
 // New makes a Runner holding no job: its environment's settings read, ansible-core's version too.
@@ -165,6 +191,9 @@ func (r *Runner) onSettings(msg socket.Message) {
 	}
 	r.fromController = next
 	now := r.effective()
+	if r.cache != nil {
+		r.cache.SetMaxBytes(int64(now["cacheMb"].(int)) * 1048576)
+	}
 	var changed []string
 	for _, s := range settings.Tunables {
 		if before[s.Key] != now[s.Key] {
@@ -448,6 +477,10 @@ func (r *Runner) Handle(s *socket.Session, msg socket.Message) {
 		r.onRun(s, msg)
 	case "cancel":
 		r.onCancel(msg)
+	case "file":
+		if r.cache != nil {
+			r.cache.Deliver(msg)
+		}
 	case "ack":
 		r.onAck(msg)
 	}
@@ -539,13 +572,21 @@ func (r *Runner) start(s *socket.Session, id int64, msg socket.Message, sec ansi
 	paths, _ := msg["paths"].(map[string]any)
 	files, _ := msg["files"].(map[string]any)
 	pj := ansible.Job{ID: id, Extravars: extravarsOf(spec["extravars"]), LastOrder: asInt(spec["lastOrder"]), Mask: j.mask,
-		PlaybookDir: playbookDir(paths), InventoryRoots: inventoryRoots(paths)}
+		PlaybookDir: playbookDir(paths, "", false), InventoryRoots: inventoryRoots(paths)}
 	io := &jobIO{r: r, id: id}
 	transfer := r.effective()["files"] == "transfer" && (files["playbooks"] != nil || len(asList(files["inventories"])) > 0)
+	cache := r.cache
 	go func() {
+		ready := true
 		if transfer {
-			io.End(pj.LastOrder+1, "stderr", "failed", "[ERROR]: this runner cannot fetch a job's files yet: set RTE_FILES=local and mount the playbooks", map[string]any{})
-		} else {
+			folder, err := r.fetchFiles(cache, id, files, paths, &pj)
+			defer cache.Release(folder)
+			if err != nil {
+				io.End(pj.LastOrder+1, "stderr", "failed", "[ERROR]: "+err.Error(), map[string]any{})
+				ready = false
+			}
+		}
+		if ready {
 			runPlaybook(pj, sec, io)
 		}
 		r.mu.Lock()
@@ -556,6 +597,62 @@ func (r *Runner) start(s *socket.Session, id int64, msg socket.Message, sec ansi
 			delete(r.jobs, id)
 		}
 	}()
+}
+
+// fetchFiles fetches a job's files from the controller and unpacks them into a folder of its own:
+// its playbooks, its inventories ; its playbook's folder and inventories then those.
+//
+// Args:
+//
+//	cache: the cache of the jobs' files.
+//	id: the job.
+//	given: the run message's files ({ playbooks: { hash }, inventories: [{ repository, hash }] }).
+//	paths: the run message's paths.
+//	pj: the job ; its folders set.
+//
+// Returns:
+//
+//	The job's folder, to release once it ran ; empty when none was made.
+//
+// Errors:
+//
+//	When the files cannot be fetched or unpacked.
+func (r *Runner) fetchFiles(cache *files.Cache, id int64, given, paths map[string]any, pj *ansible.Job) (string, error) {
+	if cache == nil {
+		return "", errors.New("this runner has no cache for the job's files")
+	}
+	folder, err := cache.JobFolder(id)
+	if err != nil {
+		return "", err
+	}
+	ask := func(h string) bool {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		return r.session != nil && r.session.Send(socket.Message{"t": "fetch", "hash": h})
+	}
+	playbooks := ""
+	if pb, _ := given["playbooks"].(map[string]any); pb != nil {
+		h, _ := pb["hash"].(string)
+		if playbooks, err = cache.Checkout(h, ask, filepath.Join(folder, "playbooks")); err != nil {
+			return folder, err
+		}
+	}
+	pj.PlaybookDir = playbookDir(paths, playbooks, true)
+	if list := asList(given["inventories"]); len(list) > 0 {
+		var roots []ansible.Root
+		for i, v := range list {
+			inv, _ := v.(map[string]any)
+			h, _ := inv["hash"].(string)
+			repo, _ := inv["repository"].(string)
+			dir, err := cache.Checkout(h, ask, filepath.Join(folder, fmt.Sprintf("inventory-%d", i)))
+			if err != nil {
+				return folder, err
+			}
+			roots = append(roots, ansible.Root{Repository: repo, Dir: dir})
+		}
+		pj.InventoryRoots = roots
+	}
+	return folder, nil
 }
 
 // extravarsOf reads a job's extra vars: an object, or its JSON text.
@@ -595,28 +692,31 @@ func asList(v any) []any {
 	return l
 }
 
-// playbookDir resolves a job's playbook folder from its paths, as the controller's own Runner does
-// with local files: its repository's root (playbookRoot), else its repository's playbooks folder
-// when it has one, else the repository, else ANSIBLE_PATH ; the sub folder under it.
+// playbookDir resolves a job's playbook folder, as the controller's own Runner does: the
+// playbooks the controller sent when it sent them ; else, with local files, its repository's root
+// (playbookRoot), its repository's playbooks folder when it has one, the repository, or
+// ANSIBLE_PATH ; the sub folder under it.
 //
 // Args:
 //
 //	paths: the run message's paths ({ playbookRepo, inventoryRepos, playbookRoot }).
+//	sent: the folder of the playbooks the controller sent, empty when it sent none.
+//	transferred: tells the job's files were sent (its repository is then not on this Runner).
 //
 // Returns:
 //
 //	The resolver.
-func playbookDir(paths map[string]any) func(string) (string, error) {
+func playbookDir(paths map[string]any, sent string, transferred bool) func(string) (string, error) {
 	return func(sub string) (string, error) {
 		repo, _ := paths["playbookRepo"].(string)
-		var root string
-		if b, _ := paths["playbookRoot"].(bool); b {
+		root := sent
+		if b, _ := paths["playbookRoot"].(bool); b && root == "" {
 			folder, err := ansible.RepoFolder(settings.RepoPath(), repo)
-			if err != nil || !exists(folder) {
+			if transferred || err != nil || !exists(folder) {
 				return "", fmt.Errorf("playbookRepository '%s' is not a repository used for playbooks", repo)
 			}
 			root = folder
-		} else if repo != "" {
+		} else if root == "" && repo != "" {
 			folder, err := ansible.RepoFolder(settings.RepoPath(), repo)
 			if err != nil {
 				return "", err
@@ -625,7 +725,7 @@ func playbookDir(paths map[string]any) func(string) (string, error) {
 			if exists(filepath.Join(folder, "playbooks")) {
 				root = filepath.Join(folder, "playbooks")
 			}
-		} else {
+		} else if root == "" {
 			root = settings.AnsiblePath()
 		}
 		if sub != "" {
@@ -828,14 +928,21 @@ func (r *Runner) Detach(s *socket.Session) {
 	if r.session == s {
 		r.session = nil
 		r.welcomed = false
+		if r.cache != nil {
+			r.cache.FailAll(errors.New("the socket to the controller closed while the job's files came"))
+		}
 	}
 }
 
-// SendHealth sends its health: what it runs, its free slots and its settings.
+// SendHealth sends its health: what it runs, its free slots and its settings ; and says its
+// cache is in use.
 func (r *Runner) SendHealth() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.sendHealth()
+	if r.cache != nil {
+		r.cache.Heartbeat(time.Now())
+	}
 }
 
 // sendHealth sends the health, while welcomed. The caller holds the lock.
