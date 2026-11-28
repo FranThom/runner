@@ -5,32 +5,38 @@
 [![Docs](https://img.shields.io/badge/docs-ansibleforms.com-informational)](https://ansibleforms.com)
 
 The Runner that runs the playbooks and workflows of an [AnsibleForms](https://github.com/ansibleforms/ansibleforms) controller, written in Go.
-It joins the controller, runs each job it is handed with ansible-core, and sends the job's output back as it runs.
+It joins the controller and runs each job it is handed in a container of its own, on Docker, Podman or Kubernetes.
 
 ```bash
 docker run -d --name af-runner \
   -e CONTROLLER_URL=https://forms.example.com -e RTE_TOKEN=<at least 16 characters> \
   -e RTE_JOIN_TOKEN=<a join token from Connections > Runners> \
-  -v af-runner:/home/node/work ghcr.io/ansibleforms/ansibleforms-rte-runner
+  -v /var/run/docker.sock:/var/run/docker.sock --group-add <the socket's group id> \
+  -v af-runner:/app/dist/persistent ghcr.io/ansibleforms/ansibleforms-rte-runner
 ```
 
 ## Features
 
-The controller decides what runs and where; the Runner runs it, and keeps nothing it does not need.
+The controller decides what runs and where; the Runner runs it, each job apart, and keeps nothing it does not need.
 
 - **Two ways to join:** dials the controller, or is dialed by it when it can be reached
 - **Joins with a token:** a join token approves it at once, else an admin approves it
+- **A container per job:** each job runs in a fresh container of `RTE_IMAGE`, removed once it ends
+- **Docker, Podman or Kubernetes:** through their API, a pod per job on Kubernetes
 - **Runs ansible-core:** every playbook, with its inventory, credentials, limit and extra vars
 - **Live output:** every line reaches the controller's job as it runs, its secrets masked
-- **Pause and resume:** a playbook holds before its next task, and goes on in the same process
-- **Survives a restart:** a playbook resumes at its first unfinished task after the Runner restarts
+- **Survives a restart:** a restarted Runner finds its jobs' containers and reads on where it stopped
 - **Survives a drop:** what the controller did not store yet is sent again after a reconnect
-- **One binary:** no Node.js, only the Runner, Python and the ansible-core of its image
+- **One small binary:** no Node.js, no Python: the jobs' image brings ansible-core
 
 ## How it works
 
 The controller hands each job to one of its Runners, with the playbook's files and the job's credentials sealed for it.
-The Runner runs the playbook and sends its output, events, artifacts and end back to the job.
+The Runner starts a container of its own for the job and writes the job on its stdin: its files, extra vars and secrets.
+
+In that container the Runner's own binary runs the playbook with the image's ansible-core, and writes the job's output,
+events and end as numbered lines, which the Runner reads as the container's logs and sends to the controller.
+Nothing is shared on the network or on a disk between the Runner and its jobs, and an abort stops the container.
 
 A Runner meets the controller in one of two modes (`RTE_MODE`):
 
@@ -39,7 +45,35 @@ A Runner meets the controller in one of two modes (`RTE_MODE`):
 | `outbound` | It dials the controller and keeps one socket open: no port to open on the Runner's side |
 | `inbound` | The controller dials it: for a Runner the controller can reach, but not the other way round |
 
+Its jobs run on one engine (`RTE_ENGINE`), in the image `RTE_IMAGE` names (`ansibleforms-rte-core:7` by default):
+
+| Engine | What the Runner needs |
+|---|---|
+| `docker` | The Docker socket mounted (`RTE_ENGINE_SOCKET` or `DOCKER_HOST` when it is elsewhere) |
+| `podman` | The Podman socket mounted (`RTE_ENGINE_SOCKET` or `CONTAINER_HOST` when it is elsewhere) |
+| `kubernetes` | A pod whose service account has the Role below: the default when it runs in a pod |
+
 A Runner works with every controller that speaks the same contract, whatever their releases.
+[.env.example](.env.example) lists every setting, with its default.
+
+## Kubernetes
+
+On Kubernetes each job is a pod in the Runner's namespace (`RTE_NAMESPACE` for another one).
+An init container copies the Runner's binary from its own image (`RTE_RUNNER_IMAGE`), and the job's container runs it.
+
+The Runner's service account needs this Role, which [deploy/kubernetes-rbac.yaml](deploy/kubernetes-rbac.yaml) creates with its binding:
+
+| Resource | Verbs | What for |
+|---|---|---|
+| `pods` | create, get, list, patch, delete | Make a job's pod, follow it, stop it (its deadline lowered), remove it |
+| `pods/log` | get | Read the job's lines |
+| `pods/attach` | create, get | Write the job on the pod's stdin |
+
+```bash
+kubectl apply -n <namespace> -f deploy/kubernetes-rbac.yaml
+```
+
+Run the Runner's pod with `serviceAccountName: af-runner`. Private images take `RTE_IMAGE_PULL_SECRETS`.
 
 ## Contributing
 

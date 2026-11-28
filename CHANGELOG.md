@@ -5,4 +5,10 @@ The changes made to the Runner between two releases wait under Unreleased and go
 
 ## Unreleased
 
-- **Written in Go:** the RTE Runner of AnsibleForms, in development, with its outbound and inbound modes
+### Added
+
+- **Written in Go:** the RTE Runner of AnsibleForms, with its outbound and inbound modes
+- **A container per job:** each job runs in a fresh container of `RTE_IMAGE`, removed once it ends
+- **Docker, Podman or Kubernetes:** `RTE_ENGINE` picks the engine; a pod per job on Kubernetes
+- **Survives a restart:** a restarted Runner finds its jobs' containers and reads on where it stopped
+- **Its image and binaries:** `ghcr.io/ansibleforms/ansibleforms-rte-runner`, and static binaries for Linux
