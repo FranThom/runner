@@ -18,7 +18,7 @@ docker run -d --name af-runner \
 
 The controller decides what runs and where; the Runner runs it, and keeps nothing it does not need.
 
-- **Three ways to join:** dials the controller, is dialed by it, or reads the controller's database
+- **Two ways to join:** dials the controller, or is dialed by it when it can be reached
 - **Joins with a token:** a join token approves it at once, else an admin approves it
 - **Runs ansible-core:** every playbook, with its inventory, credentials, limit and extra vars
 - **Live output:** every line reaches the controller's job as it runs, its secrets masked
@@ -29,26 +29,17 @@ The controller decides what runs and where; the Runner runs it, and keeps nothin
 
 ## How it works
 
-A job is launched in the controller; the controller hands it to one of its Runners with the playbook's files,
-and with the job's credentials sealed for that Runner. The Runner runs the playbook and sends its output, its events,
-its artifacts and its end back as the job's.
+The controller hands each job to one of its Runners, with the playbook's files and the job's credentials sealed for it.
+The Runner runs the playbook and sends its output, events, artifacts and end back to the job.
 
-A Runner meets the controller in one of three modes (`RTE_MODE`):
+A Runner meets the controller in one of two modes (`RTE_MODE`):
 
 | Mode | How it joins |
 |---|---|
 | `outbound` | It dials the controller and keeps one socket open: no port to open on the Runner's side |
 | `inbound` | The controller dials it: for a Runner the controller can reach, but not the other way round |
-| `database` | It reads its jobs from the controller's database and writes their output there (until 8.0) |
 
 A Runner works with every controller that speaks the same contract, whatever their releases.
-
-## Versions
-
-This Runner is in development. Until it is released, the controller's own Runner (the `rte` images built from
-the [AnsibleForms](https://github.com/ansibleforms/ansibleforms) repository) runs the playbooks; it stays until AnsibleForms 8.0.
-Once released, each AnsibleForms release publishes `ansibleforms-rte-runner` at the same version, for amd64 and arm64,
-and [CHANGELOG.md](CHANGELOG.md) lists its own changes.
 
 ## Contributing
 
