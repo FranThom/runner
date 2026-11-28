@@ -9,6 +9,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"io"
 	"math/big"
 	"net"
@@ -281,11 +282,14 @@ func TestRunNoCache(t *testing.T) {
 	}
 }
 
-// TestRunNoPlugins checks run refuses to start when it cannot write its callback plugins.
-func TestRunNoPlugins(t *testing.T) {
+// TestRunNoBinary checks run refuses to start when it cannot find its own binary, the
+// entrypoint of its jobs' containers.
+func TestRunNoBinary(t *testing.T) {
 	runEnv(t, "inbound")
-	t.Setenv("TMPDIR", filepath.Join(t.TempDir(), "missing"))
-	if code, _, errs := output(t, "run"); code != 1 || !strings.Contains(errs, "callback plugins") {
+	was := executable
+	defer func() { executable = was }()
+	executable = func() (string, error) { return "", errors.New("no /proc") }
+	if code, _, errs := output(t, "run"); code != 1 || !strings.Contains(errs, "own binary cannot be found") {
 		t.Errorf("exit %d, %q", code, errs)
 	}
 }

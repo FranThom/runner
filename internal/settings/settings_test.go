@@ -2,6 +2,7 @@ package settings
 
 import (
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -16,7 +17,7 @@ func clear(t *testing.T) {
 	t.Helper()
 	for _, k := range []string{"RTE_SPOOL_PATH", "RTE_CACHE_PATH", "ANSIBLE_PATH", "INVENTORY_PATH", "REPO_PATH", "RTE_MODE", "PORT", "LISTEN_HOST",
 		"RTE_NAME", "RTE_TOKEN", "RTE_JOIN_TOKEN", "RTE_URL", "CONTROLLER_URL", "APP_URL", "CONTROLLER_TLS_VERIFY", "APP_TLS_VERIFY",
-		"HTTPS", "HTTPS_CERT", "HTTPS_KEY", "METRICS_TOKEN", "RTE_MAX_JOBS", "RTE_CACHE_MB", "RTE_FILES", "RTE_DRAIN_SECONDS"} {
+		"HTTPS", "HTTPS_CERT", "HTTPS_KEY", "METRICS_TOKEN", "RTE_MAX_JOBS", "RTE_CACHE_MB", "RTE_FILES", "RTE_DRAIN_SECONDS", "RTE_ENGINE"} {
 		t.Setenv(k, "")
 	}
 }
@@ -189,5 +190,45 @@ func TestProblems(t *testing.T) {
 	t.Setenv("CONTROLLER_URL", "")
 	if p := Problems(); len(p) != 0 {
 		t.Errorf("inbound, added by hand: %v", p)
+	}
+	t.Setenv("RTE_ENGINE", "lxc")
+	if p := Problems(); len(p) != 1 || !strings.Contains(p[0], "is not an engine") {
+		t.Errorf("an engine that is not one: %v", p)
+	}
+}
+
+// TestEngine checks the engine, its socket, and the environment of the jobs' containers.
+func TestEngine(t *testing.T) {
+	for _, name := range []string{"RTE_ENGINE", "RTE_ENGINE_SOCKET", "DOCKER_HOST", "CONTAINER_HOST", "LOG_LEVEL", "PROCESS_MAX_BUFFER", "MASK_EXTRAVARS_REGEX", "TZ"} {
+		t.Setenv(name, "")
+		os.Unsetenv(name)
+	}
+	if Engine() != "docker" || EngineSocket() != "/var/run/docker.sock" {
+		t.Errorf("defaults: %s %s", Engine(), EngineSocket())
+	}
+	t.Setenv("DOCKER_HOST", "tcp://10.0.0.1:2375")
+	if EngineSocket() != "/var/run/docker.sock" {
+		t.Error("a DOCKER_HOST that is no unix socket is left")
+	}
+	t.Setenv("DOCKER_HOST", "unix:///run/user/1000/docker.sock")
+	if EngineSocket() != "/run/user/1000/docker.sock" {
+		t.Error("DOCKER_HOST")
+	}
+	t.Setenv("RTE_ENGINE", " Podman ")
+	if Engine() != "podman" || EngineSocket() != "/run/podman/podman.sock" {
+		t.Errorf("podman: %s %s", Engine(), EngineSocket())
+	}
+	t.Setenv("CONTAINER_HOST", "unix:///run/user/1000/podman/podman.sock")
+	if EngineSocket() != "/run/user/1000/podman/podman.sock" {
+		t.Error("CONTAINER_HOST")
+	}
+	t.Setenv("RTE_ENGINE_SOCKET", "unix:///x.sock")
+	if EngineSocket() != "/x.sock" {
+		t.Error("RTE_ENGINE_SOCKET")
+	}
+	t.Setenv("LOG_LEVEL", "debug")
+	t.Setenv("TZ", "Europe/Madrid")
+	if env := strings.Join(JobEnv(), ","); env != "LOG_LEVEL=debug,TZ=Europe/Madrid" {
+		t.Errorf("job env %s", env)
 	}
 }

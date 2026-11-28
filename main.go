@@ -20,10 +20,9 @@ import (
 	"time"
 
 	"github.com/ansibleforms/runner/internal/agent"
-	"github.com/ansibleforms/runner/internal/ansible"
+	"github.com/ansibleforms/runner/internal/engine/docker"
 	"github.com/ansibleforms/runner/internal/files"
 	"github.com/ansibleforms/runner/internal/logger"
-	"github.com/ansibleforms/runner/internal/plugins"
 	"github.com/ansibleforms/runner/internal/runner"
 	"github.com/ansibleforms/runner/internal/settings"
 	"github.com/ansibleforms/runner/internal/shutdown"
@@ -54,6 +53,7 @@ CONTROLLER_URL, PORT and LOG_LEVEL, and the others .env.example lists.
 // which end it.
 var (
 	exit        = os.Exit
+	executable  = os.Executable
 	stopped     = make(chan struct{})
 	stopping    = shutdown.IsStopping
 	healthEvery = 20 * time.Second
@@ -220,18 +220,14 @@ func run() int {
 		return 1
 	}
 
-	// step 2 : the callback plugins every run loads, in a folder of their own
-	pluginsDir, err := os.MkdirTemp("", "af_callback_plugins_")
-	if err == nil {
-		err = plugins.Write(pluginsDir)
-	}
+	// step 2 : the engine of the jobs' containers, its own binary their entrypoint
+	binary, err := executable()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Runner: its callback plugins cannot be written (%v) ; refusing to start\n", err)
+		fmt.Fprintf(os.Stderr, "Runner: its own binary cannot be found (%v) ; refusing to start\n", err)
 		return 1
 	}
-	ansible.PluginsDir = pluginsDir
-	removePlugins := func() error { return os.RemoveAll(pluginsDir) }
-	shutdown.OnShutdown("plugins", removePlugins)
+	eng := docker.New(settings.EngineSocket(), settings.NodeID(), binary, settings.JobEnv())
+	logger.Notice("Runner '%s': its jobs run in containers of %s, on %s (%s)", settings.Name(), settings.Image(), settings.Engine(), settings.EngineSocket())
 
 	// step 3 : the cache of the jobs' files, and the jobs an earlier start left, their items to
 	// be sent again
@@ -242,6 +238,7 @@ func run() int {
 		return 1
 	}
 	r.SetCache(cache)
+	r.SetEngine(eng)
 	if err := r.ResumeSpools(); err != nil {
 		logger.Error("Runner: the spools of an earlier start cannot be read: %v", err)
 	}
@@ -316,7 +313,6 @@ func run() int {
 	// released (in the tests only) : what it started stops, its dial last
 	ticker.Stop()
 	_ = server.Close()
-	_ = removePlugins()
 	if dialer != nil {
 		_ = dialer.Stop()
 		<-dialer.Done()

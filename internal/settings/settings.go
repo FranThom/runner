@@ -239,6 +239,54 @@ func Image() string {
 	return "ghcr.io/ansibleforms/ansibleforms-rte-core:7"
 }
 
+// Engine is what runs the jobs' containers (RTE_ENGINE): docker or podman.
+//
+// Returns:
+//
+//	The engine, docker by default.
+func Engine() string {
+	if v := strings.ToLower(strings.TrimSpace(os.Getenv("RTE_ENGINE"))); v != "" {
+		return v
+	}
+	return "docker"
+}
+
+// EngineSocket is the engine's unix socket: RTE_ENGINE_SOCKET, else DOCKER_HOST (docker) or
+// CONTAINER_HOST (podman) when they name a unix socket, else the engine's usual one.
+//
+// Returns:
+//
+//	The socket's path.
+func EngineSocket() string {
+	if v := strings.TrimSpace(os.Getenv("RTE_ENGINE_SOCKET")); v != "" {
+		return strings.TrimPrefix(v, "unix://")
+	}
+	host, def := "DOCKER_HOST", "/var/run/docker.sock"
+	if Engine() == "podman" {
+		host, def = "CONTAINER_HOST", "/run/podman/podman.sock"
+	}
+	if v := strings.TrimSpace(os.Getenv(host)); strings.HasPrefix(v, "unix://") {
+		return strings.TrimPrefix(v, "unix://")
+	}
+	return def
+}
+
+// JobEnv is the environment each job's container gets: the Runner's settings its job reads,
+// those set only.
+//
+// Returns:
+//
+//	NAME=value lines.
+func JobEnv() []string {
+	var env []string
+	for _, name := range []string{"LOG_LEVEL", "PROCESS_MAX_BUFFER", "MASK_EXTRAVARS_REGEX", "TZ"} {
+		if v, ok := os.LookupEnv(name); ok {
+			env = append(env, name+"="+v)
+		}
+	}
+	return env
+}
+
 // ProcessMaxBuffer is the most of a playbook's stream stored (PROCESS_MAX_BUFFER), 50 MiB by
 // default.
 //
@@ -380,6 +428,9 @@ func Problems() []string {
 		problems = append(problems, "set RTE_MODE to outbound or inbound: the database mode is the controller's own Runner's, until 8.0")
 	default:
 		problems = append(problems, fmt.Sprintf("RTE_MODE=%q is not a mode: set outbound or inbound", Mode()))
+	}
+	if e := Engine(); e != "docker" && e != "podman" {
+		problems = append(problems, fmt.Sprintf("RTE_ENGINE=%q is not an engine: set docker or podman", e))
 	}
 	if len(Token()) < 16 {
 		problems = append(problems, "set RTE_TOKEN (at least 16 characters)")
