@@ -1,0 +1,5 @@
+# the binary built locally (the image builds the released one)
+/ansibleforms-rte-runner
+.env
+# the tests' coverage
+coverage.out
