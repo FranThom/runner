@@ -5,4 +5,4 @@ The changes made to the Runner between two releases wait under Unreleased and go
 
 ## Unreleased
 
-- **Written in Go:** the RTE Runner of AnsibleForms, in development, with its outbound, inbound and database modes
+- **Written in Go:** the RTE Runner of AnsibleForms, in development, with its outbound and inbound modes
