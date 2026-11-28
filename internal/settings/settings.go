@@ -336,12 +336,58 @@ func EngineSocket() string {
 //	NAME=value lines.
 func JobEnv() []string {
 	var env []string
-	for _, name := range []string{"LOG_LEVEL", "PROCESS_MAX_BUFFER", "MASK_EXTRAVARS_REGEX", "TZ"} {
+	for _, name := range []string{"LOG_LEVEL", "PROCESS_MAX_BUFFER", "MASK_EXTRAVARS_REGEX", "TZ", "PYTHONPATH"} {
 		if v, ok := os.LookupEnv(name); ok {
 			env = append(env, name+"="+v)
 		}
 	}
 	return env
+}
+
+// JobMount is a host folder or file each job's container gets (RTE_JOB_MOUNTS).
+type JobMount struct {
+	// Host is the path as the Runner sees it: in a container of the same engine, translated to
+	// the host's through that container's mounts ; else the host's own.
+	Host string
+	// Container is where the job sees it.
+	Container string
+	// Write is true for rw ; read-only by default.
+	Write bool
+}
+
+// JobMounts are the host folders and files each job's container gets, as AWX's "Paths to expose
+// to isolated jobs": RTE_JOB_MOUNTS, a comma separated list of host:container[:ro|rw]. Docker
+// and Podman only ; read-only unless rw.
+//
+// Returns:
+//
+//	The mounts ; none by default.
+//
+// Errors:
+//
+//	When an entry is not host:container[:ro|rw] with two absolute paths.
+func JobMounts() ([]JobMount, error) {
+	var mounts []JobMount
+	for _, entry := range strings.Split(os.Getenv("RTE_JOB_MOUNTS"), ",") {
+		if entry = strings.TrimSpace(entry); entry == "" {
+			continue
+		}
+		parts := strings.Split(entry, ":")
+		m := JobMount{}
+		switch {
+		case len(parts) == 2:
+		case len(parts) == 3 && (parts[2] == "ro" || parts[2] == "rw"):
+			m.Write = parts[2] == "rw"
+		default:
+			return nil, fmt.Errorf("RTE_JOB_MOUNTS entry %q is not host:container[:ro|rw]", entry)
+		}
+		m.Host, m.Container = parts[0], parts[1]
+		if !filepath.IsAbs(m.Host) || !filepath.IsAbs(m.Container) {
+			return nil, fmt.Errorf("RTE_JOB_MOUNTS entry %q needs two absolute paths", entry)
+		}
+		mounts = append(mounts, m)
+	}
+	return mounts, nil
 }
 
 // ProcessMaxBuffer is the most of a playbook's stream stored (PROCESS_MAX_BUFFER), 50 MiB by
@@ -488,6 +534,11 @@ func Problems() []string {
 	}
 	if e := Engine(); e != "docker" && e != "podman" && e != "kubernetes" {
 		problems = append(problems, fmt.Sprintf("RTE_ENGINE=%q is not an engine: set docker, podman or kubernetes", e))
+	}
+	if mounts, err := JobMounts(); err != nil {
+		problems = append(problems, err.Error())
+	} else if len(mounts) > 0 && Engine() == "kubernetes" {
+		problems = append(problems, "RTE_JOB_MOUNTS is for docker or podman: on kubernetes, build what the jobs need into RTE_IMAGE")
 	}
 	if len(Token()) < 16 {
 		problems = append(problems, "set RTE_TOKEN (at least 16 characters)")

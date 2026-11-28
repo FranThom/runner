@@ -21,6 +21,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/ansibleforms/runner/internal/engine"
 )
@@ -45,7 +46,12 @@ type Engine struct {
 	env    []string
 	// StopSeconds is how long a stopped container has to end its job before it is killed.
 	StopSeconds int
-	client      *http.Client
+	// Binds are the paths each job's container gets (source:container:ro|rw). A source is the
+	// Runner's own path: in a container of the same engine, it is translated to the host's
+	// through that container's mounts on the first job (resolve) ; else it is the host's.
+	Binds    []string
+	resolved sync.Once
+	client   *http.Client
 }
 
 // New makes an engine.
@@ -234,6 +240,7 @@ func (e *Engine) agentTar() (*bytes.Buffer, error) {
 // binary as its entrypoint, its stdin attached, started, and the job written on its stdin. A
 // container that cannot be started is removed.
 func (e *Engine) Start(ctx context.Context, spec engine.Spec, stdin io.Reader) (string, error) {
+	e.resolved.Do(func() { e.Binds = e.resolve(ctx, e.Binds) })
 	if err := e.pull(ctx, spec.Image); err != nil {
 		return "", err
 	}
@@ -248,6 +255,7 @@ func (e *Engine) Start(ctx context.Context, spec engine.Spec, stdin io.Reader) (
 		"Image": spec.Image, "Entrypoint": []string{AgentPath}, "Cmd": []string{"job"}, "Env": e.env,
 		"Labels":    map[string]string{LabelJob: strconv.FormatInt(spec.JobID, 10), LabelRunner: e.runner},
 		"OpenStdin": true, "StdinOnce": true, "AttachStdin": true, "Tty": false,
+		"HostConfig": map[string]any{"Binds": e.Binds},
 	}, &created)
 	if err != nil {
 		return "", err
@@ -376,6 +384,53 @@ func (d *demux) Read(p []byte) (int, error) {
 }
 
 func (d *demux) Close() error { return d.body.Close() }
+
+// hostname is the Runner's own host name: in a container, its id by default.
+var hostname = os.Hostname
+
+// resolve translates the sources of binds from the Runner's own paths to the engine host's: when
+// the Runner runs in a container of this engine (it finds itself by its host name), a source
+// under one of its mounts becomes that mount's source on the host. Else they stay as they are.
+//
+// Args:
+//
+//	ctx: the context of the call.
+//	binds: source:container:mode.
+//
+// Returns:
+//
+//	The binds, their sources on the engine's host.
+func (e *Engine) resolve(ctx context.Context, binds []string) []string {
+	name, err := hostname()
+	if len(binds) == 0 || err != nil {
+		return binds
+	}
+	var self struct {
+		Mounts []struct {
+			Source      string
+			Destination string
+		}
+	}
+	if e.callJSON(ctx, http.MethodGet, "/containers/"+url.PathEscape(name)+"/json", nil, &self) != nil {
+		return binds
+	}
+	out := make([]string, 0, len(binds))
+	for _, b := range binds {
+		source, rest, _ := strings.Cut(b, ":")
+		best := -1
+		for i, m := range self.Mounts {
+			if (source == m.Destination || strings.HasPrefix(source, strings.TrimSuffix(m.Destination, "/")+"/")) &&
+				(best < 0 || len(m.Destination) > len(self.Mounts[best].Destination)) {
+				best = i
+			}
+		}
+		if best >= 0 {
+			source = self.Mounts[best].Source + strings.TrimPrefix(source, self.Mounts[best].Destination)
+		}
+		out = append(out, source+":"+rest)
+	}
+	return out
+}
 
 // State says how a container is.
 func (e *Engine) State(ctx context.Context, id string) (engine.State, error) {

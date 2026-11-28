@@ -119,7 +119,13 @@ func command(args []string) int {
 //	When the Runner is not in a pod that Kubernetes can be reached from.
 func newEngine(binary string) (engine.Engine, string, error) {
 	if settings.Engine() != "kubernetes" {
-		return docker.New(settings.EngineSocket(), settings.NodeID(), binary, settings.JobEnv()), settings.EngineSocket(), nil
+		eng := docker.New(settings.EngineSocket(), settings.NodeID(), binary, settings.JobEnv())
+		// checked by Problems before the Runner starts
+		mounts, _ := settings.JobMounts()
+		for _, m := range mounts {
+			eng.Binds = append(eng.Binds, m.Host+":"+m.Container+map[bool]string{false: ":ro", true: ":rw"}[m.Write])
+		}
+		return eng, settings.EngineSocket(), nil
 	}
 	cfg, err := kubernetes.InCluster(settings.ServiceAccount)
 	if err != nil {

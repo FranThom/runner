@@ -17,7 +17,7 @@ func clear(t *testing.T) {
 	t.Helper()
 	for _, k := range []string{"RTE_SPOOL_PATH", "RTE_CACHE_PATH", "ANSIBLE_PATH", "INVENTORY_PATH", "REPO_PATH", "RTE_MODE", "PORT", "LISTEN_HOST",
 		"RTE_NAME", "RTE_TOKEN", "RTE_JOIN_TOKEN", "RTE_URL", "CONTROLLER_URL", "APP_URL", "CONTROLLER_TLS_VERIFY", "APP_TLS_VERIFY",
-		"HTTPS", "HTTPS_CERT", "HTTPS_KEY", "METRICS_TOKEN", "RTE_MAX_JOBS", "RTE_CACHE_MB", "RTE_FILES", "RTE_DRAIN_SECONDS", "RTE_ENGINE"} {
+		"HTTPS", "HTTPS_CERT", "HTTPS_KEY", "METRICS_TOKEN", "RTE_MAX_JOBS", "RTE_CACHE_MB", "RTE_FILES", "RTE_DRAIN_SECONDS", "RTE_ENGINE", "RTE_JOB_MOUNTS"} {
 		t.Setenv(k, "")
 	}
 }
@@ -228,7 +228,8 @@ func TestEngine(t *testing.T) {
 	}
 	t.Setenv("LOG_LEVEL", "debug")
 	t.Setenv("TZ", "Europe/Madrid")
-	if env := strings.Join(JobEnv(), ","); env != "LOG_LEVEL=debug,TZ=Europe/Madrid" {
+	t.Setenv("PYTHONPATH", "/py/lib")
+	if env := strings.Join(JobEnv(), ","); env != "LOG_LEVEL=debug,TZ=Europe/Madrid,PYTHONPATH=/py/lib" {
 		t.Errorf("job env %s", env)
 	}
 }
@@ -281,5 +282,41 @@ func TestKubernetes(t *testing.T) {
 	t.Setenv("RTE_TOKEN", "token-0123456789abcdef")
 	if p := Problems(); len(p) != 0 {
 		t.Errorf("kubernetes: %v", p)
+	}
+}
+
+// TestJobMounts checks RTE_JOB_MOUNTS: read-only by default, rw on demand, refused entries, and
+// refused on kubernetes.
+func TestJobMounts(t *testing.T) {
+	t.Setenv("RTE_JOB_MOUNTS", "")
+	if m, err := JobMounts(); err != nil || len(m) != 0 {
+		t.Errorf("none: %v %v", m, err)
+	}
+	t.Setenv("RTE_JOB_MOUNTS", " /srv/roles:/etc/ansible/roles ,, /srv/py:/py:rw,/a:/b:ro")
+	m, err := JobMounts()
+	if err != nil || len(m) != 3 || m[0] != (JobMount{"/srv/roles", "/etc/ansible/roles", false}) || !m[1].Write || m[2].Write {
+		t.Errorf("mounts: %v %v", m, err)
+	}
+	for _, bad := range []string{"/a", "/a:/b:rx", "a:/b", "/a:b", "/a:/b:ro:x"} {
+		t.Setenv("RTE_JOB_MOUNTS", bad)
+		if _, err := JobMounts(); err == nil {
+			t.Errorf("%q is taken", bad)
+		}
+	}
+	clear(t)
+	t.Setenv("RTE_TOKEN", "token-0123456789abcdef")
+	t.Setenv("CONTROLLER_URL", "https://forms.example.com")
+	t.Setenv("RTE_JOB_MOUNTS", "a:/b")
+	if p := Problems(); len(p) != 1 || !strings.Contains(p[0], "absolute") {
+		t.Errorf("a relative mount: %v", p)
+	}
+	t.Setenv("RTE_JOB_MOUNTS", "/a:/b")
+	t.Setenv("RTE_ENGINE", "kubernetes")
+	if p := Problems(); len(p) != 1 || !strings.Contains(p[0], "docker or podman") {
+		t.Errorf("mounts on kubernetes: %v", p)
+	}
+	t.Setenv("RTE_ENGINE", "docker")
+	if p := Problems(); len(p) != 0 {
+		t.Errorf("mounts on docker: %v", p)
 	}
 }

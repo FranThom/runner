@@ -5,6 +5,10 @@ The changes made to the Runner between two releases wait under Unreleased and go
 
 ## Unreleased
 
+### Added
+
+- **Host folders in the jobs:** `RTE_JOB_MOUNTS` mounts host folders into every job's container, on Docker and Podman
+
 ### Fixed
 
 - **Outbound by default:** a Runner started without `RTE_MODE` dials the controller, as the README shows

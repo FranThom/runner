@@ -22,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ansibleforms/runner/internal/engine/docker"
 	"github.com/ansibleforms/runner/internal/settings"
 	"github.com/ansibleforms/runner/internal/shutdown"
 	"github.com/ansibleforms/runner/internal/version"
@@ -311,9 +312,12 @@ func TestRunKubernetes(t *testing.T) {
 func TestNewEngine(t *testing.T) {
 	t.Setenv("RTE_ENGINE", "podman")
 	t.Setenv("RTE_ENGINE_SOCKET", "/x.sock")
-	if _, where, err := newEngine("/bin/runner"); err != nil || where != "/x.sock" {
+	t.Setenv("RTE_JOB_MOUNTS", "/srv/roles:/etc/ansible/roles, /srv/py:/py:rw")
+	if eng, where, err := newEngine("/bin/runner"); err != nil || where != "/x.sock" ||
+		strings.Join(eng.(*docker.Engine).Binds, ",") != "/srv/roles:/etc/ansible/roles:ro,/srv/py:/py:rw" {
 		t.Errorf("podman: %s %v", where, err)
 	}
+	t.Setenv("RTE_JOB_MOUNTS", "")
 	t.Setenv("RTE_ENGINE", "kubernetes")
 	t.Setenv("KUBERNETES_SERVICE_HOST", "10.96.0.1")
 	t.Setenv("KUBERNETES_SERVICE_PORT", "443")

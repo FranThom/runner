@@ -31,12 +31,17 @@ func TestRealPlaybook(t *testing.T) {
 	}
 	e := New(socket, "rte-integration", binary, []string{"LOG_LEVEL=info"})
 	e.StopSeconds = 10
+	// a host folder mounted into every job, read-only (RTE_JOB_MOUNTS)
+	shared := t.TempDir()
+	_ = os.WriteFile(filepath.Join(shared, "greeting.txt"), []byte("mounted from the host"), 0o644)
+	_ = os.Chmod(shared, 0o755)
+	e.Binds = []string{shared + ":/mnt/af:ro"}
 	dir := t.TempDir()
 	_ = os.WriteFile(filepath.Join(dir, "site.yml"), []byte(`- hosts: localhost
   gather_facts: false
   tasks:
     - ansible.builtin.debug:
-        msg: "hello from job {{ job_id }}"
+        msg: "hello from job {{ job_id }}, {{ lookup('ansible.builtin.file', '/mnt/af/greeting.txt') }}"
     - ansible.builtin.pause:
         seconds: "{{ wait }}"
 `), 0o644)
@@ -80,7 +85,7 @@ func TestRealPlaybook(t *testing.T) {
 		})
 		return status, out.String()
 	}
-	if status, out := run(1, 0, false); status != "success" || !strings.Contains(out, "hello from job 1") {
+	if status, out := run(1, 0, false); status != "success" || !strings.Contains(out, "hello from job 1, mounted from the host") {
 		t.Errorf("a job: %s\n%s", status, out)
 	}
 	if status, out := run(2, 120, true); status != "aborted" {
