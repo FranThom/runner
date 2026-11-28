@@ -7,6 +7,7 @@
 package main
 
 import (
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -135,7 +136,7 @@ func answer(w http.ResponseWriter, status int, body map[string]string) {
 // Returns:
 //
 //	The handler.
-func probes(connected func() bool) http.Handler {
+func probes(connected func() bool) *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/live", func(w http.ResponseWriter, r *http.Request) {
 		answer(w, http.StatusOK, map[string]string{"status": "live"})
@@ -151,6 +152,47 @@ func probes(connected func() bool) http.Handler {
 		}
 	})
 	return mux
+}
+
+// certToSend is the certificate an inbound Runner sends the controller when it registers, so the
+// controller dials it pinned to it: its own, when it serves https at an https address.
+//
+// Args:
+//
+//	certText: its certificate file, empty without HTTPS=1.
+//
+// Returns:
+//
+//	The certificates as PEM, empty when none goes.
+func certToSend(certText string) string {
+	if certText == "" || !strings.HasPrefix(strings.ToLower(settings.URL()), "https://") {
+		return ""
+	}
+	pem, _, err := socket.ParseCertBundle(certText)
+	if err != nil {
+		logger.Warning("Runner '%s': HTTPS_CERT is not sent to the controller (%v): the controller does not pin it and checks this runner's certificate as any other", settings.Name(), err)
+		return ""
+	}
+	return pem
+}
+
+// inboundNotices says how the controller reaches an inbound Runner: its certificate's
+// fingerprint over https, a warning over plain http.
+//
+// Args:
+//
+//	certText: its certificate file, empty without HTTPS=1.
+func inboundNotices(certText string) {
+	switch {
+	case certText != "":
+		pinned := ""
+		if certToSend(certText) != "" {
+			pinned = " (sent to the controller when it registers: the controller dials it pinned to it)"
+		}
+		logger.Notice("Runner '%s': certificate fingerprint %s%s", settings.Name(), socket.CertFingerprint(certText), pinned)
+	case strings.HasPrefix(strings.ToLower(settings.URL()), "http://"):
+		logger.Warning("Runner '%s': inbound over plain http: the controller sends RTE_TOKEN in clear. Set HTTPS=1 and an https RTE_URL so the controller pins this runner's certificate", settings.Name())
+	}
 }
 
 // run starts the Runner and keeps it running until SIGTERM or SIGINT.
@@ -200,14 +242,37 @@ func run() int {
 		logger.Error("Runner: the spools of an earlier start cannot be read: %v", err)
 	}
 
-	// step 4 : its probes : alive, and ready once the controller welcomed it (outbound)
+	// step 4 : its probes (alive, and ready once the controller welcomed it in outbound mode) ;
+	// in inbound mode the controller's socket ; over https with HTTPS=1, its own certificate
+	mux := probes(r.IsWelcomed)
+	inbound := settings.Mode() == "inbound"
+	if inbound {
+		mux.Handle(socket.RunnerSocketPath, socket.Listener(settings.Token(), r))
+	}
 	server := &http.Server{
 		Addr:              net.JoinHostPort(settings.ListenHost(), strconv.Itoa(settings.Port())),
-		Handler:           probes(r.IsWelcomed),
+		Handler:           mux,
 		ReadHeaderTimeout: 5 * time.Second,
 	}
+	certText := ""
+	if settings.HTTPS() {
+		pair, err := tls.LoadX509KeyPair(settings.HTTPSCert(), settings.HTTPSKey())
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Runner: HTTPS=1 needs its certificate and key (HTTPS_CERT, HTTPS_KEY): %v ; refusing to start\n", err)
+			return 1
+		}
+		server.TLSConfig = &tls.Config{Certificates: []tls.Certificate{pair}, MinVersion: tls.VersionTLS12}
+		raw, _ := os.ReadFile(settings.HTTPSCert())
+		certText = string(raw)
+	}
 	go func() {
-		if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		var err error
+		if server.TLSConfig != nil {
+			err = server.ListenAndServeTLS("", "")
+		} else {
+			err = server.ListenAndServe()
+		}
+		if err != nil && err != http.ErrServerClosed {
 			logger.Error("Runner: it cannot listen on %s: %v", server.Addr, err)
 		}
 	}()
@@ -236,7 +301,11 @@ func run() int {
 		dialer = d
 		shutdown.OnShutdown("socket", d.Stop)
 	} else {
-		logger.Warning("Runner '%s': the inbound socket is not in this Runner yet: the controller cannot reach it", settings.Name())
+		inboundNotices(certText)
+		// with the controller's address : one call, so the controller knows it and dials it
+		if settings.ControllerURL() != "" {
+			go socket.Register(settings.Token(), certToSend(certText), done)
+		}
 	}
 
 	<-done

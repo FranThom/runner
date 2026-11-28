@@ -1,8 +1,16 @@
 package main
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/json"
+	"encoding/pem"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
 	"os"
@@ -126,6 +134,8 @@ func runEnv(t *testing.T, mode string) int {
 	if mode == "outbound" {
 		t.Setenv("CONTROLLER_URL", "http://127.0.0.1:1")
 	}
+	t.Setenv("HTTPS", "")
+	t.Setenv("RTE_URL", "")
 	t.Setenv("RTE_SPOOL_PATH", filepath.Join(t.TempDir(), "spool"))
 	t.Setenv("RTE_CACHE_PATH", filepath.Join(t.TempDir(), "files"))
 	// a fake ansible-playbook, first on the PATH : its version at once, as where ansible is not
@@ -333,4 +343,88 @@ func httpRequest(t *testing.T, path string) *http.Request {
 		t.Fatal(err)
 	}
 	return req
+}
+
+// ─── inbound ──────────────────────────────────────────────────────────────────
+
+// selfSigned writes a self-signed certificate and its key.
+//
+// Args:
+//
+//	t: the test.
+//
+// Returns:
+//
+//	The certificate's file and the key's.
+func selfSigned(t *testing.T) (string, string) {
+	t.Helper()
+	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	tmpl := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "runner"}, IPAddresses: []net.IP{net.ParseIP("127.0.0.1")},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour)}
+	der, _ := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	k, _ := x509.MarshalECPrivateKey(key)
+	dir := t.TempDir()
+	cert, keyFile := filepath.Join(dir, "cert.pem"), filepath.Join(dir, "key.pem")
+	_ = os.WriteFile(cert, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600)
+	_ = os.WriteFile(keyFile, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: k}), 0o600)
+	return cert, keyFile
+}
+
+// TestRunInboundHTTPS checks an inbound Runner over https: its probes and the controller's
+// socket served with its certificate, its registration started.
+func TestRunInboundHTTPS(t *testing.T) {
+	port := runEnv(t, "inbound")
+	cert, key := selfSigned(t)
+	t.Setenv("HTTPS", "1")
+	t.Setenv("HTTPS_CERT", cert)
+	t.Setenv("HTTPS_KEY", key)
+	t.Setenv("RTE_URL", "https://127.0.0.1:"+strconv.Itoa(port))
+	t.Setenv("CONTROLLER_URL", "http://127.0.0.1:1")
+	done := make(chan int, 1)
+	go func() { done <- run() }()
+	client := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}}
+	var res *http.Response
+	var err error
+	for i := 0; i < 500; i++ {
+		if res, err = client.Get("https://127.0.0.1:" + strconv.Itoa(port) + "/rte/v1/socket"); err == nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err != nil || res.StatusCode != http.StatusUnauthorized {
+		t.Errorf("the socket without a token: %v %v", res, err)
+	}
+	close(stopped)
+	<-done
+}
+
+// TestRunHTTPSWithoutCert checks HTTPS=1 without its certificate refuses to start.
+func TestRunHTTPSWithoutCert(t *testing.T) {
+	runEnv(t, "inbound")
+	t.Setenv("HTTPS", "1")
+	t.Setenv("HTTPS_CERT", filepath.Join(t.TempDir(), "none.pem"))
+	if code, _, errs := output(t, "run"); code != 1 || !strings.Contains(errs, "HTTPS_CERT, HTTPS_KEY") {
+		t.Errorf("exit %d, %q", code, errs)
+	}
+}
+
+// TestCertToSend checks the certificate an inbound Runner sends: its own at an https address ;
+// none at an http one, without one, or one that cannot be read.
+func TestCertToSend(t *testing.T) {
+	cert, _ := selfSigned(t)
+	raw, _ := os.ReadFile(cert)
+	t.Setenv("RTE_URL", "https://runner-1:8000")
+	if got := certToSend(string(raw)); !strings.HasPrefix(got, "-----BEGIN CERTIFICATE-----") {
+		t.Errorf("sent %q", got)
+	}
+	if certToSend("not a certificate") != "" || certToSend("") != "" {
+		t.Error("none sent")
+	}
+	inboundNotices(string(raw))
+	inboundNotices("not a certificate")
+	t.Setenv("RTE_URL", "http://runner-1:8000")
+	if certToSend(string(raw)) != "" {
+		t.Error("an http address, none sent")
+	}
+	inboundNotices("")
 }
