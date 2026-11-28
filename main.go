@@ -19,8 +19,10 @@ import (
 	"time"
 
 	"github.com/ansibleforms/runner/internal/logger"
+	"github.com/ansibleforms/runner/internal/runner"
 	"github.com/ansibleforms/runner/internal/settings"
 	"github.com/ansibleforms/runner/internal/shutdown"
+	"github.com/ansibleforms/runner/internal/socket"
 	"github.com/ansibleforms/runner/internal/version"
 )
 
@@ -42,12 +44,13 @@ CONTROLLER_URL, PORT and LOG_LEVEL, and the others .env.example lists.
 }
 
 // What main and run call, the tests replace: the process's exit, what run waits on once
-// started, and whether the process stops. Nothing closes stopped in the process: SIGTERM runs the closers of internal/shutdown,
+// started, whether the process stops, and how often it sends its health. Nothing closes stopped in the process: SIGTERM runs the closers of internal/shutdown,
 // which end it.
 var (
-	exit     = os.Exit
-	stopped  = make(chan struct{})
-	stopping = shutdown.IsStopping
+	exit        = os.Exit
+	stopped     = make(chan struct{})
+	stopping    = shutdown.IsStopping
+	healthEvery = 20 * time.Second
 )
 
 func main() {
@@ -168,10 +171,16 @@ func run() int {
 		return 1
 	}
 
-	// step 2 : its probes ; the controller's socket comes next
+	// step 2 : the jobs an earlier start left, their items to be sent again
+	r := runner.New()
+	if err := r.ResumeSpools(); err != nil {
+		logger.Error("Runner: the spools of an earlier start cannot be read: %v", err)
+	}
+
+	// step 3 : its probes : alive, and ready once the controller welcomed it (outbound)
 	server := &http.Server{
 		Addr:              net.JoinHostPort(settings.ListenHost(), strconv.Itoa(settings.Port())),
-		Handler:           probes(func() bool { return false }),
+		Handler:           probes(r.IsWelcomed),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 	go func() {
@@ -182,8 +191,38 @@ func run() int {
 	shutdown.OnShutdown("listener", server.Close)
 	logger.Notice("Runner '%s' %s starting, %s", settings.Name(), version.App, settings.Mode())
 
-	<-stopped
-	// released (in the tests only)
+	// step 4 : its health every 20 seconds, and the controller's socket
+	ticker, done := time.NewTicker(healthEvery), stopped
+	go func() {
+		for {
+			select {
+			case <-ticker.C:
+				r.SendHealth()
+			case <-done:
+				return
+			}
+		}
+	}()
+	var dialer *socket.Dialer
+	if settings.Mode() == "outbound" {
+		d, err := socket.DialOut(settings.Token(), r)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Runner: %v ; refusing to start\n", err)
+			return 1
+		}
+		dialer = d
+		shutdown.OnShutdown("socket", d.Stop)
+	} else {
+		logger.Warning("Runner '%s': the inbound socket is not in this Runner yet: the controller cannot reach it", settings.Name())
+	}
+
+	<-done
+	// released (in the tests only) : what it started stops, its dial last
+	ticker.Stop()
 	_ = server.Close()
+	if dialer != nil {
+		_ = dialer.Stop()
+		<-dialer.Done()
+	}
 	return 0
 }

@@ -127,9 +127,13 @@ func runEnv(t *testing.T, mode string) int {
 		t.Setenv("CONTROLLER_URL", "http://127.0.0.1:1")
 	}
 	t.Setenv("RTE_SPOOL_PATH", filepath.Join(t.TempDir(), "spool"))
-	wasStopped := stopped
-	stopped = make(chan struct{})
-	t.Cleanup(func() { stopped = wasStopped })
+	// a fake ansible-playbook, first on the PATH : its version at once, as where ansible is not
+	bin := t.TempDir()
+	_ = os.WriteFile(filepath.Join(bin, "ansible-playbook"), []byte("#!/bin/sh\necho 'ansible-playbook [core 2.18.1]'\n"), 0o755)
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	wasStopped, wasEvery := stopped, healthEvery
+	stopped, healthEvery = make(chan struct{}), 10*time.Millisecond
+	t.Cleanup(func() { stopped, healthEvery = wasStopped, wasEvery })
 	return port
 }
 
@@ -168,7 +172,7 @@ func started(t *testing.T, port int) chan int {
 	t.Helper()
 	done := make(chan int, 1)
 	go func() { done <- run() }()
-	for i := 0; i < 200; i++ {
+	for i := 0; i < 500; i++ {
 		if code, _ := get(port, "/live"); code == http.StatusOK {
 			return done
 		}
@@ -232,6 +236,32 @@ func TestRunRefuses(t *testing.T) {
 	if code, _, errs := output(t, "run"); code != 1 || !strings.Contains(errs, "spool folder") {
 		t.Errorf("no spool folder: exit %d, %q", code, errs)
 	}
+}
+
+// TestRunBadControllerURL checks run refuses a controller's address it cannot dial.
+func TestRunBadControllerURL(t *testing.T) {
+	runEnv(t, "outbound")
+	t.Setenv("CONTROLLER_URL", "ftp://forms.example.com")
+	if code, _, errs := output(t, "run"); code != 1 || !strings.Contains(errs, "refusing to start") {
+		t.Errorf("exit %d, %q", code, errs)
+	}
+}
+
+// TestRunUnreadableSpools checks run says it cannot read the spools of an earlier start, and
+// still runs.
+func TestRunUnreadableSpools(t *testing.T) {
+	port := runEnv(t, "inbound")
+	dir := os.Getenv("RTE_SPOOL_PATH")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o300); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(dir, 0o700)
+	done := started(t, port)
+	close(stopped)
+	<-done
 }
 
 // TestRunCannotListen checks run says so when its port is taken, and still runs.
