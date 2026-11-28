@@ -476,6 +476,8 @@ type fakeEngine struct {
 	startErr   error
 	stopErr    error
 	logsErrs   int
+	listed     []engine.Found
+	listErr    error
 	script     func(c *container, w *jobstream.Writer)
 }
 
@@ -552,6 +554,12 @@ func (e *fakeEngine) Remove(_ context.Context, id string) error {
 	e.removed = append(e.removed, id)
 	os.RemoveAll(e.containers[id].folder)
 	return nil
+}
+
+func (e *fakeEngine) List(context.Context) ([]engine.Found, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.listed, e.listErr
 }
 
 // counts says what the engine did.
@@ -971,5 +979,74 @@ func TestPaths(t *testing.T) {
 	}
 	if len(extravarsOf(map[string]any{"b": 2.0})) != 1 || len(extravarsOf(`{"a":1}`)) != 1 || len(extravarsOf("null")) != 0 || len(extravarsOf("bad")) != 0 || len(extravarsOf(nil)) != 0 || asList("x") != nil {
 		t.Error("readers")
+	}
+}
+
+// TestResumeContainers checks a restart with jobs' containers left: a job that ran on followed
+// again from the lines it relayed already (its earlier ones not sent twice), a job whose container
+// is gone abandoned, a container of no job it holds removed ; a container that ended without its
+// job's end ends it after the last output ; an engine that cannot list says it.
+func TestResumeContainers(t *testing.T) {
+	env(t)
+	dir := os.Getenv("RTE_SPOOL_PATH")
+	_ = os.MkdirAll(dir, 0o700)
+	wasRetry := retryLogs
+	retryLogs = 5 * time.Millisecond
+	defer func() { retryLogs = wasRetry }()
+	// job 61 relayed two lines before the restart ; job 62 had no container ; job 63 ended
+	sp := socket.OpenSpool(dir, 61)
+	sp.Append(socket.Item{"kind": "started"})
+	sp.Append(socket.Item{"kind": "output", "record": map[string]any{"order": 5}})
+	socket.OpenSpool(dir, 62).Append(socket.Item{"kind": "started"})
+	socket.OpenSpool(dir, 63).Append(socket.Item{"kind": "end"})
+	sp = socket.OpenSpool(dir, 64)
+	sp.Append(socket.Item{"kind": "output", "record": map[string]any{"order": 7}})
+	eng := newEngine(nil)
+	logs := &lockedBuffer{}
+	w := jobstream.NewWriter(logs)
+	w.Write(map[string]any{"kind": "started"})
+	w.Write(map[string]any{"kind": "output", "record": map[string]any{"order": 5}})
+	w.Write(map[string]any{"kind": "output", "record": map[string]any{"order": 6}})
+	w.Write(map[string]any{"kind": "end", "order": 7, "status": "success"})
+	eng.containers["k61"] = &container{logs: logs, state: engine.State{Running: true}, stopped: make(chan struct{})}
+	eng.containers["k64"] = &container{logs: &lockedBuffer{}, state: engine.State{ExitCode: 137}, stopped: make(chan struct{})}
+	eng.containers["k99"] = &container{logs: &lockedBuffer{}, stopped: make(chan struct{})}
+	eng.listed = []engine.Found{{ID: "k61", JobID: 61}, {ID: "k64", JobID: 64}, {ID: "k99", JobID: 99}}
+	r, c, conn, _ := connected(t)
+	r.SetEngine(eng)
+	if err := r.ResumeSpools(); err != nil {
+		t.Fatal(err)
+	}
+	send(t, conn, socket.Message{"t": "welcome"})
+	got := map[float64][]map[string]any{}
+	for len(got[61]) < 4 || len(got[62]) < 2 || len(got[64]) < 2 {
+		m := c.next(t, "item")
+		got[m["jobId"].(float64)] = append(got[m["jobId"].(float64)], m["item"].(map[string]any))
+	}
+	if k := got[61]; k[2]["record"].(map[string]any)["order"] != 6.0 || k[3]["status"] != "success" {
+		t.Errorf("job 61: %v", k)
+	}
+	if k := got[62]; k[1]["kind"] != "abandon" {
+		t.Errorf("job 62: %v", k)
+	}
+	if k := got[64]; k[1]["order"] != 8.0 || !strings.Contains(k[1]["message"].(string), "status 137") {
+		t.Errorf("job 64: %v", k)
+	}
+	for _, removed := eng.counts(); removed < 3; _, removed = eng.counts() {
+		time.Sleep(5 * time.Millisecond)
+	}
+	for _, id := range []int64{61, 64} {
+		for func() bool { r.mu.Lock(); defer r.mu.Unlock(); return r.jobs[id].running }() {
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+	eng.set(func() { eng.listErr = errors.New("socket refused") })
+	if err := New().ResumeSpools(); err != nil {
+		t.Error(err)
+	}
+	r2 := New()
+	r2.SetEngine(eng)
+	if err := r2.ResumeSpools(); err != nil {
+		t.Error(err)
 	}
 }

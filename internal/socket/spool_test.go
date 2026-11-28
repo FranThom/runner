@@ -41,6 +41,26 @@ func TestSpool(t *testing.T) {
 	}
 }
 
+// TestSpoolLastOrder checks the last output number read back from a spool's file: its outputs'
+// records and its end, none in an empty one.
+func TestSpoolLastOrder(t *testing.T) {
+	dir := t.TempDir()
+	s := OpenSpool(dir, 6)
+	if s.LastOrder() != 0 {
+		t.Error("an empty spool")
+	}
+	s.Append(Item{"kind": "output", "record": map[string]any{"order": 9}})
+	s.Append(Item{"kind": "output", "record": map[string]any{"order": 4}})
+	s.Append(Item{"kind": "started"})
+	if n := OpenSpool(dir, 6).LastOrder(); n != 9 {
+		t.Errorf("outputs: %d", n)
+	}
+	s.Append(Item{"kind": "end", "order": 12})
+	if n := OpenSpool(dir, 6).LastOrder(); n != 12 {
+		t.Errorf("its end: %d", n)
+	}
+}
+
 // TestSpoolEdges checks a cut and a null line read back, an item without a number, the memory
 // kept to its last items, a repeated ack, and a rewind.
 func TestSpoolEdges(t *testing.T) {

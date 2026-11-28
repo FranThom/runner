@@ -272,6 +272,27 @@ func (s *Spool) Ack(seq int64) bool {
 //	True when the spool can go.
 func (s *Spool) Done() bool { return s.Ended && s.Acked >= s.Seq }
 
+// LastOrder reads the last output number among the spool's items: its outputs' records and its
+// end.
+//
+// Returns:
+//
+//	The number, 0 when none.
+func (s *Spool) LastOrder() int64 {
+	var order int64
+	s.readLines(func(item Item) bool {
+		// read back from the file: its numbers are JSON's
+		if rec, ok := item["record"].(map[string]any); ok {
+			n, _ := rec["order"].(float64)
+			order = max(order, int64(n))
+		}
+		n, _ := item["order"].(float64)
+		order = max(order, int64(n))
+		return true
+	})
+	return order
+}
+
 // Rewind makes everything not acked go again (after a reconnect).
 func (s *Spool) Rewind() { s.Next = s.Acked + 1 }
 

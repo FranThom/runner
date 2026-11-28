@@ -110,6 +110,21 @@ func (h *host) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		h.images[image] = true
+	case call == "GET /containers/json":
+		var filters map[string][]string
+		_ = json.Unmarshal([]byte(r.URL.Query().Get("filters")), &filters)
+		if r.URL.Query().Get("all") != "1" || len(filters["label"]) != 1 {
+			answer(400, "listed wrong")(w)
+			return
+		}
+		var list []map[string]any
+		for id, bx := range h.boxes {
+			labels := bx.create["Labels"].(map[string]any)
+			if filters["label"][0] == LabelRunner+"="+labels[LabelRunner].(string) {
+				list = append(list, map[string]any{"Id": id, "Labels": labels})
+			}
+		}
+		json.NewEncoder(w).Encode(list)
 	case call == "POST /containers/create":
 		h.n++
 		id := fmt.Sprintf("c%d", h.n)
@@ -364,5 +379,27 @@ func TestStateStopRemove(t *testing.T) {
 	h.fail["DELETE"] = answer(409, "removal in progress")
 	if err := e.Remove(ctx, "c9"); err == nil || !strings.Contains(err.Error(), "removal in progress (409)") {
 		t.Errorf("a removal refused: %v", err)
+	}
+}
+
+// TestList checks the Runner's jobs' containers found by their labels: another Runner's left out,
+// one without a job's number left out ; a list refused.
+func TestList(t *testing.T) {
+	h := newHost(t)
+	e := engineOn(t, h)
+	ctx := context.Background()
+	h.images["rte:1"] = true
+	id, _ := e.Start(ctx, engine.Spec{JobID: 21, Image: "rte:1"}, strings.NewReader(""))
+	h.mu.Lock()
+	h.boxes["other"] = &box{create: map[string]any{"Labels": map[string]any{LabelRunner: "rte-other-8000", LabelJob: "22"}}}
+	h.boxes["odd"] = &box{create: map[string]any{"Labels": map[string]any{LabelRunner: "rte-test-8000", LabelJob: "x"}}}
+	h.mu.Unlock()
+	found, err := e.List(ctx)
+	if err != nil || len(found) != 1 || found[0].ID != id || found[0].JobID != 21 {
+		t.Errorf("found %v %v", found, err)
+	}
+	h.fail["GET /containers/json"] = answer(500, "busy")
+	if _, err := e.List(ctx); err == nil {
+		t.Error("a list refused")
 	}
 }

@@ -586,14 +586,24 @@ func (r *Runner) start(s *socket.Session, id int64, msg socket.Message, sec json
 	cache, eng := r.cache, r.engine
 	go func() {
 		r.run(j, h, paths, given, transfer, cache, eng)
-		r.mu.Lock()
-		defer r.mu.Unlock()
-		j.running = false
-		if j.spool.Done() {
-			j.spool.Remove()
-			delete(r.jobs, id)
-		}
+		r.finish(j, id)
 	}()
+}
+
+// finish marks a job's run ended: let go once its items are all acked.
+//
+// Args:
+//
+//	j: the job.
+//	id: its id.
+func (r *Runner) finish(j *job, id int64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	j.running = false
+	if j.spool.Done() {
+		j.spool.Remove()
+		delete(r.jobs, id)
+	}
 }
 
 // emit adds an item to a job's spool and sends it.
@@ -683,7 +693,6 @@ func (r *Runner) run(j *job, h jobstream.Header, paths, given map[string]any, tr
 		fail("[ERROR]: the job's container could not start: " + err.Error())
 		return
 	}
-	defer func() { _ = eng.Remove(ctx, id) }()
 	r.mu.Lock()
 	j.container = id
 	abort := j.abort
@@ -691,18 +700,37 @@ func (r *Runner) run(j *job, h jobstream.Header, paths, given map[string]any, tr
 	if abort {
 		go func() { _ = eng.Stop(ctx, id) }()
 	}
+	r.follow(j, h.ID, eng, id, 0, h.LastOrder)
+}
 
-	// step 3 : its lines, as its items, read again after a drop
-	rd := &jobstream.Reader{}
+// follow reads a job's container to its end: its lines relayed as the job's items, read again
+// after a drop ; a container that ended without the job's end ends it as failed ; the container
+// removed once it ended.
+//
+// Args:
+//
+//	j: the job.
+//	jobID: its id.
+//	eng: the engine.
+//	id: the container.
+//	last: the last of its lines relayed already (0 for none).
+//	order: the last output number of the job so far.
+func (r *Runner) follow(j *job, jobID int64, eng engine.Engine, id string, last, order int64) {
+	ctx := context.Background()
+	defer func() { _ = eng.Remove(ctx, id) }()
+	rd := &jobstream.Reader{Last: last}
 	ended := false
 	relay := func(item map[string]any) {
-		if item["kind"] == "started" {
+		switch item["kind"] {
+		case "started":
 			item["host"] = settings.NodeID()
-		}
-		if item["kind"] == "end" {
+		case "output":
+			rec, _ := item["record"].(map[string]any)
+			order = max(order, asInt(rec["order"]))
+		case "end":
 			ended = true
 		}
-		r.emit(j, h.ID, socket.Item(item))
+		r.emit(j, jobID, socket.Item(item))
 	}
 	for {
 		if logs, err := eng.Logs(ctx, id); err == nil {
@@ -720,7 +748,8 @@ func (r *Runner) run(j *job, h jobstream.Header, paths, given map[string]any, tr
 				logs.Close()
 			}
 			if !ended {
-				fail(fmt.Sprintf("[ERROR]: the job's container ended without the job's end (status %d)", st.ExitCode))
+				r.emit(j, jobID, socket.Item{"kind": "end", "order": order + 1, "stream": "stderr", "status": "failed",
+					"message": fmt.Sprintf("[ERROR]: the job's container ended without the job's end (status %d)", st.ExitCode), "artifacts": map[string]any{}})
 			}
 			return
 		}
@@ -1007,6 +1036,7 @@ func (r *Runner) ResumeSpools() error {
 	if err != nil {
 		return err
 	}
+	found := r.containers()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for _, e := range entries {
@@ -1015,10 +1045,50 @@ func (r *Runner) ResumeSpools() error {
 			continue
 		}
 		sp := socket.OpenSpool(dir, id)
-		r.jobs[id] = &job{spool: sp}
-		if !sp.Ended {
-			sp.Append(socket.Item{"kind": "abandon", "message": "the runner restarted while the playbook ran"})
+		j := &job{spool: sp}
+		r.jobs[id] = j
+		if sp.Ended {
+			continue
 		}
+		if cid, ok := found[id]; ok {
+			// its container runs on, or ended meanwhile: read on from the lines relayed already
+			delete(found, id)
+			j.running, j.container = true, cid
+			logger.Notice("Runner: job %d's container is still there: following it again", id)
+			last, order, eng := sp.Seq, sp.LastOrder(), r.engine
+			go func() {
+				r.follow(j, id, eng, cid, last, order)
+				r.finish(j, id)
+			}()
+			continue
+		}
+		sp.Append(socket.Item{"kind": "abandon", "message": "the runner restarted while the playbook ran"})
+	}
+	// the containers of jobs it holds no more: removed
+	for id, cid := range found {
+		logger.Notice("Runner: removing the container of job %d, a job it no longer holds", id)
+		go func() { _ = r.engine.Remove(context.Background(), cid) }()
 	}
 	return nil
+}
+
+// containers finds the jobs' containers an earlier start left on the engine.
+//
+// Returns:
+//
+//	The containers by their job ; none without an engine, or when the engine cannot say.
+func (r *Runner) containers() map[int64]string {
+	found := map[int64]string{}
+	if r.engine == nil {
+		return found
+	}
+	list, err := r.engine.List(context.Background())
+	if err != nil {
+		logger.Error("Runner: the containers of an earlier start cannot be listed: %v", err)
+		return found
+	}
+	for _, c := range list {
+		found[c.JobID] = c.ID
+	}
+	return found
 }

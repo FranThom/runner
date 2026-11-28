@@ -396,6 +396,25 @@ func (e *Engine) Stop(ctx context.Context, id string) error {
 	return e.callJSON(ctx, http.MethodPost, "/containers/"+id+"/stop?t="+strconv.Itoa(e.StopSeconds), nil, nil)
 }
 
+// List finds the Runner's jobs' containers, running or ended, by their labels.
+func (e *Engine) List(ctx context.Context) ([]engine.Found, error) {
+	filters, _ := json.Marshal(map[string][]string{"label": {LabelRunner + "=" + e.runner}})
+	var list []struct {
+		ID     string `json:"Id"`
+		Labels map[string]string
+	}
+	if err := e.callJSON(ctx, http.MethodGet, "/containers/json?all=1&filters="+url.QueryEscape(string(filters)), nil, &list); err != nil {
+		return nil, err
+	}
+	var found []engine.Found
+	for _, c := range list {
+		if id, err := strconv.ParseInt(c.Labels[LabelJob], 10, 64); err == nil && id > 0 {
+			found = append(found, engine.Found{ID: c.ID, JobID: id})
+		}
+	}
+	return found, nil
+}
+
 // Remove removes a container, running or not ; one gone already is no error.
 func (e *Engine) Remove(ctx context.Context, id string) error {
 	err := e.callJSON(ctx, http.MethodDelete, "/containers/"+id+"?force=1&v=1", nil, nil)

@@ -24,6 +24,14 @@ type State struct {
 	ExitCode int
 }
 
+// Found is a job's container an engine holds.
+type Found struct {
+	// ID is the container.
+	ID string
+	// JobID is its job.
+	JobID int64
+}
+
 // Engine starts and follows the jobs' containers.
 type Engine interface {
 	// Start starts a job's container, the job written on its stdin (closed after it), and the
@@ -37,4 +45,7 @@ type Engine interface {
 	Stop(ctx context.Context, id string) error
 	// Remove removes it.
 	Remove(ctx context.Context, id string) error
+	// List finds the Runner's jobs' containers, running or ended: a Runner that restarts follows
+	// them again.
+	List(ctx context.Context) ([]Found, error)
 }

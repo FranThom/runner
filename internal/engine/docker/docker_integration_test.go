@@ -18,7 +18,8 @@ import (
 // TestRealPlaybook runs a real playbook in a container of a real host: the Runner's binary
 // (AF_RUNNER_BINARY, a static build) in RTE_IMAGE, on the host's socket (RTE_ENGINE_SOCKET, else
 // /var/run/docker.sock). Its lines are read as the container's logs: it started, said its
-// output, and ended successfully ; a second job is aborted by a stop.
+// output, and ended successfully ; a second job is aborted by a stop. Each is listed by its
+// labels while it is there.
 func TestRealPlaybook(t *testing.T) {
 	binary, image := os.Getenv("AF_RUNNER_BINARY"), os.Getenv("RTE_IMAGE")
 	if binary == "" || image == "" {
@@ -52,6 +53,11 @@ func TestRealPlaybook(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer e.Remove(context.Background(), cid)
+		// a Runner that restarts finds it by its labels
+		found, err := e.List(ctx)
+		if err != nil || len(found) != 1 || found[0].ID != cid || found[0].JobID != id {
+			t.Errorf("listed %v %v", found, err)
+		}
 		if stop {
 			go func() { time.Sleep(8 * time.Second); _ = e.Stop(ctx, cid) }()
 		}
