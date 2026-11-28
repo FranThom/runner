@@ -199,7 +199,7 @@ func TestProblems(t *testing.T) {
 
 // TestEngine checks the engine, its socket, and the environment of the jobs' containers.
 func TestEngine(t *testing.T) {
-	for _, name := range []string{"RTE_ENGINE", "RTE_ENGINE_SOCKET", "DOCKER_HOST", "CONTAINER_HOST", "LOG_LEVEL", "PROCESS_MAX_BUFFER", "MASK_EXTRAVARS_REGEX", "TZ"} {
+	for _, name := range []string{"RTE_ENGINE", "KUBERNETES_SERVICE_HOST", "RTE_ENGINE_SOCKET", "DOCKER_HOST", "CONTAINER_HOST", "LOG_LEVEL", "PROCESS_MAX_BUFFER", "MASK_EXTRAVARS_REGEX", "TZ"} {
 		t.Setenv(name, "")
 		os.Unsetenv(name)
 	}
@@ -230,5 +230,56 @@ func TestEngine(t *testing.T) {
 	t.Setenv("TZ", "Europe/Madrid")
 	if env := strings.Join(JobEnv(), ","); env != "LOG_LEVEL=debug,TZ=Europe/Madrid" {
 		t.Errorf("job env %s", env)
+	}
+}
+
+// TestKubernetes checks the Kubernetes settings: the engine in a pod, the pods' namespace (its
+// variable, the Runner's own pod's, default), the Runner's image, and the pull secrets.
+func TestKubernetes(t *testing.T) {
+	for _, name := range []string{"RTE_ENGINE", "KUBERNETES_SERVICE_HOST", "RTE_NAMESPACE", "RTE_RUNNER_IMAGE", "RTE_IMAGE_PULL_SECRETS"} {
+		t.Setenv(name, "")
+	}
+	was := ServiceAccount
+	defer func() { ServiceAccount = was }()
+	ServiceAccount = t.TempDir()
+	t.Setenv("KUBERNETES_SERVICE_HOST", "10.96.0.1")
+	if Engine() != "kubernetes" {
+		t.Error("in a pod")
+	}
+	t.Setenv("RTE_ENGINE", "docker")
+	if Engine() != "docker" {
+		t.Error("RTE_ENGINE first")
+	}
+	if Namespace() != "default" {
+		t.Error("no namespace")
+	}
+	_ = os.WriteFile(filepath.Join(ServiceAccount, "namespace"), []byte("forms\n"), 0o600)
+	if Namespace() != "forms" {
+		t.Error("the pod's namespace")
+	}
+	t.Setenv("RTE_NAMESPACE", " jobs ")
+	if Namespace() != "jobs" {
+		t.Error("RTE_NAMESPACE")
+	}
+	if !strings.HasPrefix(RunnerImage(), "ghcr.io/ansibleforms/ansibleforms-rte-runner:") {
+		t.Errorf("runner image %s", RunnerImage())
+	}
+	t.Setenv("RTE_RUNNER_IMAGE", "my/runner:1")
+	if RunnerImage() != "my/runner:1" {
+		t.Error("RTE_RUNNER_IMAGE")
+	}
+	if PullSecrets() != nil {
+		t.Error("no pull secrets")
+	}
+	t.Setenv("RTE_IMAGE_PULL_SECRETS", " a, ,b ")
+	if s := strings.Join(PullSecrets(), "|"); s != "a|b" {
+		t.Errorf("pull secrets %s", s)
+	}
+	t.Setenv("RTE_ENGINE", "kubernetes")
+	t.Setenv("RTE_MODE", "inbound")
+	t.Setenv("CONTROLLER_URL", "")
+	t.Setenv("RTE_TOKEN", "token-0123456789abcdef")
+	if p := Problems(); len(p) != 0 {
+		t.Errorf("kubernetes: %v", p)
 	}
 }

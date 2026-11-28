@@ -1,0 +1,37 @@
+# What the Runner needs on Kubernetes: a service account whose Role lets it make each job's pod,
+# read its logs, write the job on its stdin (a websocket attach takes create and get), lower its
+# deadline to stop it (patch), and remove it. Apply it in the namespace of the Runner and its
+# jobs' pods, and run the Runner's pod as this service account (serviceAccountName: af-runner).
+#
+#   kubectl apply -n <namespace> -f deploy/kubernetes-rbac.yaml
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: af-runner
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: af-runner
+rules:
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [create, get, list, patch, delete]
+  - apiGroups: [""]
+    resources: [pods/log]
+    verbs: [get]
+  - apiGroups: [""]
+    resources: [pods/attach]
+    verbs: [create, get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: af-runner
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: af-runner
+subjects:
+  - kind: ServiceAccount
+    name: af-runner

@@ -20,7 +20,9 @@ import (
 	"time"
 
 	"github.com/ansibleforms/runner/internal/agent"
+	"github.com/ansibleforms/runner/internal/engine"
 	"github.com/ansibleforms/runner/internal/engine/docker"
+	"github.com/ansibleforms/runner/internal/engine/kubernetes"
 	"github.com/ansibleforms/runner/internal/files"
 	"github.com/ansibleforms/runner/internal/logger"
 	"github.com/ansibleforms/runner/internal/runner"
@@ -100,6 +102,36 @@ func command(args []string) int {
 	fmt.Fprintf(os.Stderr, "ansibleforms-rte-runner: '%s' is no command\n\n", name)
 	usage()
 	return 2
+}
+
+// newEngine makes the engine RTE_ENGINE names.
+//
+// Args:
+//
+//	binary: the Runner's own binary (Docker and Podman copy it into each container).
+//
+// Returns:
+//
+//	The engine, and where it is (its socket, or its cluster's API and namespace).
+//
+// Errors:
+//
+//	When the Runner is not in a pod that Kubernetes can be reached from.
+func newEngine(binary string) (engine.Engine, string, error) {
+	if settings.Engine() != "kubernetes" {
+		return docker.New(settings.EngineSocket(), settings.NodeID(), binary, settings.JobEnv()), settings.EngineSocket(), nil
+	}
+	cfg, err := kubernetes.InCluster(settings.ServiceAccount)
+	if err != nil {
+		return nil, "", err
+	}
+	cfg.Namespace, cfg.Runner, cfg.RunnerImage = settings.Namespace(), settings.NodeID(), settings.RunnerImage()
+	cfg.PullSecrets, cfg.Env = settings.PullSecrets(), settings.JobEnv()
+	eng, err := kubernetes.New(cfg)
+	if err != nil {
+		return nil, "", err
+	}
+	return eng, cfg.API + ", namespace " + cfg.Namespace, nil
 }
 
 // health is the image's HEALTHCHECK: healthy when its port takes a connection.
@@ -226,8 +258,12 @@ func run() int {
 		fmt.Fprintf(os.Stderr, "Runner: its own binary cannot be found (%v) ; refusing to start\n", err)
 		return 1
 	}
-	eng := docker.New(settings.EngineSocket(), settings.NodeID(), binary, settings.JobEnv())
-	logger.Notice("Runner '%s': its jobs run in containers of %s, on %s (%s)", settings.Name(), settings.Image(), settings.Engine(), settings.EngineSocket())
+	eng, where, err := newEngine(binary)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Runner: its engine %s cannot be reached (%v) ; refusing to start\n", settings.Engine(), err)
+		return 1
+	}
+	logger.Notice("Runner '%s': its jobs run in containers of %s, on %s (%s)", settings.Name(), settings.Image(), settings.Engine(), where)
 
 	// step 3 : the cache of the jobs' files, and the jobs an earlier start left, their items to
 	// be sent again

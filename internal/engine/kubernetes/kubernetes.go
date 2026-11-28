@@ -1,0 +1,529 @@
+// Package kubernetes is the engine of Kubernetes: its API, without client-go. A job's container
+// is a pod of its own in the Runner's namespace: an init container of the Runner's image copies
+// its binary into an emptyDir, and the job's container (RTE_IMAGE) runs it, its stdin attached
+// through the API once it runs. A stop lowers the pod's activeDeadlineSeconds, so the kubelet
+// sends a SIGTERM and keeps the pod and its logs until the Runner removes it.
+//
+// The Runner's service account needs a Role on pods (create, get, list, patch, delete), pods/log
+// (get) and pods/attach (create, get): deploy/kubernetes-rbac.yaml.
+package kubernetes
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/coder/websocket"
+
+	"github.com/ansibleforms/runner/internal/engine"
+)
+
+// Where a job's pod keeps the Runner's binary, and the binary in the Runner's image.
+const (
+	AgentDir    = "/.ansibleforms"
+	AgentPath   = AgentDir + "/ansibleforms-rte-runner"
+	ImageBinary = "/usr/local/bin/ansibleforms-rte-runner"
+)
+
+// Labels of a job's pod.
+const (
+	LabelJob    = "ansibleforms.job"
+	LabelRunner = "ansibleforms.runner"
+)
+
+// What the tests replace: how often a pod starting is looked at, and how long it may take.
+var (
+	pollEvery    = time.Second
+	startTimeout = 10 * time.Minute
+)
+
+// Config is how the Runner reaches the cluster, and what its pods are.
+type Config struct {
+	// API is the API server's address (https://host:port).
+	API string
+	// TokenFile is the service account's token, read again at each call (it rotates).
+	TokenFile string
+	// CA is the API server's certificate authority, as PEM ; none for the host's.
+	CA []byte
+	// Namespace is where the pods go.
+	Namespace string
+	// Runner is the Runner's id, its pods' label.
+	Runner string
+	// RunnerImage is the Runner's own image, its binary copied from it.
+	RunnerImage string
+	// PullSecrets are the image pull secrets of its pods.
+	PullSecrets []string
+	// Env is the environment each pod's job gets.
+	Env []string
+}
+
+// InCluster is the Config of a Runner in a pod: the API from KUBERNETES_SERVICE_HOST and
+// KUBERNETES_SERVICE_PORT, the service account's token and certificate authority.
+//
+// Args:
+//
+//	serviceAccount: the folder of the pod's service account.
+//
+// Returns:
+//
+//	The config, its namespace, runner, images and environment to fill.
+//
+// Errors:
+//
+//	When the Runner is not in a pod, or its service account's certificate authority cannot be
+//	read.
+func InCluster(serviceAccount string) (Config, error) {
+	host, port := os.Getenv("KUBERNETES_SERVICE_HOST"), os.Getenv("KUBERNETES_SERVICE_PORT")
+	if host == "" || port == "" {
+		return Config{}, errors.New("not in a pod: KUBERNETES_SERVICE_HOST and KUBERNETES_SERVICE_PORT are not set")
+	}
+	ca, err := os.ReadFile(filepath.Join(serviceAccount, "ca.crt"))
+	if err != nil {
+		return Config{}, fmt.Errorf("the service account's certificate authority cannot be read: %v", err)
+	}
+	return Config{API: "https://" + net.JoinHostPort(host, port), TokenFile: filepath.Join(serviceAccount, "token"), CA: ca}, nil
+}
+
+// Engine is a Kubernetes cluster.
+type Engine struct {
+	cfg Config
+	// StopSeconds is how long a stopped pod has to end its job before it is killed.
+	StopSeconds int
+	client      *http.Client
+}
+
+// New makes an engine.
+//
+// Args:
+//
+//	cfg: how it reaches the cluster.
+//
+// Returns:
+//
+//	The engine.
+//
+// Errors:
+//
+//	When the certificate authority holds no certificate.
+func New(cfg Config) (*Engine, error) {
+	tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12}
+	if len(cfg.CA) > 0 {
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(cfg.CA) {
+			return nil, errors.New("the cluster's certificate authority holds no certificate")
+		}
+		tlsCfg.RootCAs = pool
+	}
+	cfg.API = strings.TrimRight(cfg.API, "/")
+	return &Engine{cfg: cfg, StopSeconds: 60, client: &http.Client{Transport: &http.Transport{TLSClientConfig: tlsCfg}}}, nil
+}
+
+// ─── the API ──────────────────────────────────────────────────────────────────
+
+// apiError is what the API answered when it refused.
+type apiError struct {
+	status  int
+	message string
+}
+
+func (a *apiError) Error() string { return fmt.Sprintf("%s (%d)", a.message, a.status) }
+
+// headers are a call's headers: its token.
+//
+// Returns:
+//
+//	The headers.
+//
+// Errors:
+//
+//	When the token cannot be read.
+func (e *Engine) headers() (http.Header, error) {
+	h := http.Header{}
+	if e.cfg.TokenFile != "" {
+		token, err := os.ReadFile(e.cfg.TokenFile)
+		if err != nil {
+			return nil, fmt.Errorf("the service account's token cannot be read: %v", err)
+		}
+		h.Set("Authorization", "Bearer "+strings.TrimSpace(string(token)))
+	}
+	return h, nil
+}
+
+// call calls the API.
+//
+// Args:
+//
+//	ctx: its context.
+//	method: the HTTP method.
+//	path: the path under the namespace's pods, with its query.
+//	body: what goes, as JSON ; nil for nothing.
+//	contentType: its type.
+//
+// Returns:
+//
+//	The response, its body to close ; only a 2xx.
+//
+// Errors:
+//
+//	When the API cannot be reached, or refuses (an apiError).
+func (e *Engine) call(ctx context.Context, method, path string, body any, contentType string) (*http.Response, error) {
+	var in io.Reader
+	if body != nil {
+		// what goes is the engine's own maps: always JSON
+		raw, _ := json.Marshal(body)
+		in = bytes.NewReader(raw)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, e.cfg.API+"/api/v1/namespaces/"+url.PathEscape(e.cfg.Namespace)+"/pods"+path, in)
+	if err != nil {
+		return nil, err
+	}
+	h, err := e.headers()
+	if err != nil {
+		return nil, err
+	}
+	req.Header = h
+	if contentType != "" {
+		req.Header.Set("Content-Type", contentType)
+	}
+	res, err := e.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	if res.StatusCode >= 300 {
+		defer res.Body.Close()
+		var status struct {
+			Message string `json:"message"`
+		}
+		raw, _ := io.ReadAll(io.LimitReader(res.Body, 64*1024))
+		if json.Unmarshal(raw, &status) != nil || status.Message == "" {
+			status.Message = strings.TrimSpace(string(raw))
+		}
+		return nil, &apiError{status: res.StatusCode, message: status.Message}
+	}
+	return res, nil
+}
+
+// callJSON calls the API, and reads its JSON answer.
+//
+// Args:
+//
+//	ctx: its context.
+//	method: the HTTP method.
+//	path: the path.
+//	body: what goes ; nil for nothing.
+//	contentType: its type.
+//	out: what the answer is read into ; nil to drop it.
+//
+// Errors:
+//
+//	When the call fails.
+func (e *Engine) callJSON(ctx context.Context, method, path string, body any, contentType string, out any) error {
+	res, err := e.call(ctx, method, path, body, contentType)
+	if err != nil {
+		return err
+	}
+	defer res.Body.Close()
+	if out == nil {
+		_, _ = io.Copy(io.Discard, res.Body)
+		return nil
+	}
+	return json.NewDecoder(res.Body).Decode(out)
+}
+
+// notFound tells the API said there is no such pod.
+func notFound(err error) bool {
+	var a *apiError
+	return errors.As(err, &a) && a.status == http.StatusNotFound
+}
+
+// ─── a job's pod ──────────────────────────────────────────────────────────────
+
+// labelValue is a value a label takes: at most 63 letters, digits, dashes, dots and underscores,
+// a letter or a digit at each end ; a longer one cut and given a hash of the whole.
+//
+// Args:
+//
+//	v: the value.
+//
+// Returns:
+//
+//	The label's value.
+func labelValue(v string) string {
+	v = regexp.MustCompile(`[^A-Za-z0-9._-]`).ReplaceAllString(v, "-")
+	if len(v) > 63 {
+		sum := sha256.Sum256([]byte(v))
+		v = v[:54] + "-" + hex.EncodeToString(sum[:])[:8]
+	}
+	return strings.Trim(v, "-._")
+}
+
+// pod is a job's pod.
+//
+// Args:
+//
+//	spec: its job and image.
+//
+// Returns:
+//
+//	The pod, as the API takes it.
+func (e *Engine) pod(spec engine.Spec) map[string]any {
+	env := []map[string]string{{"name": "AF_JOB_LOGS", "value": "off"}}
+	for _, kv := range e.cfg.Env {
+		name, value, _ := strings.Cut(kv, "=")
+		env = append(env, map[string]string{"name": name, "value": value})
+	}
+	var secrets []map[string]string
+	for _, s := range e.cfg.PullSecrets {
+		secrets = append(secrets, map[string]string{"name": s})
+	}
+	agent := []map[string]any{{"name": "agent", "mountPath": AgentDir}}
+	return map[string]any{
+		"apiVersion": "v1", "kind": "Pod",
+		"metadata": map[string]any{
+			"generateName": fmt.Sprintf("af-job-%d-", spec.JobID),
+			"labels":       map[string]string{LabelJob: strconv.FormatInt(spec.JobID, 10), LabelRunner: labelValue(e.cfg.Runner)},
+		},
+		"spec": map[string]any{
+			"restartPolicy": "Never", "terminationGracePeriodSeconds": e.StopSeconds,
+			"automountServiceAccountToken": false, "enableServiceLinks": false,
+			"imagePullSecrets": secrets,
+			"volumes":          []map[string]any{{"name": "agent", "emptyDir": map[string]any{}}},
+			"initContainers": []map[string]any{{
+				"name": "agent", "image": e.cfg.RunnerImage, "command": []string{"cp", ImageBinary, AgentPath}, "volumeMounts": agent,
+			}},
+			"containers": []map[string]any{{
+				"name": "job", "image": spec.Image, "command": []string{AgentPath, "job"}, "env": env,
+				"stdin": true, "stdinOnce": true, "tty": false,
+				"volumeMounts": []map[string]any{{"name": "agent", "mountPath": AgentDir, "readOnly": true}},
+			}},
+		},
+	}
+}
+
+// podInfo is what the Runner reads of a pod.
+type podInfo struct {
+	Metadata struct {
+		Name   string            `json:"name"`
+		Labels map[string]string `json:"labels"`
+	} `json:"metadata"`
+	Status struct {
+		Phase                 string            `json:"phase"`
+		Reason                string            `json:"reason"`
+		InitContainerStatuses []containerStatus `json:"initContainerStatuses"`
+		ContainerStatuses     []containerStatus `json:"containerStatuses"`
+	} `json:"status"`
+}
+
+// containerStatus is a container's state in a pod.
+type containerStatus struct {
+	Name  string `json:"name"`
+	State struct {
+		Waiting *struct {
+			Reason  string `json:"reason"`
+			Message string `json:"message"`
+		} `json:"waiting"`
+		Running    *struct{} `json:"running"`
+		Terminated *struct {
+			ExitCode int    `json:"exitCode"`
+			Reason   string `json:"reason"`
+		} `json:"terminated"`
+	} `json:"state"`
+}
+
+// stuck are the reasons a container waits that it does not get past by itself.
+var stuck = map[string]bool{"ErrImagePull": true, "ImagePullBackOff": true, "InvalidImageName": true, "CreateContainerConfigError": true, "CreateContainerError": true}
+
+// get reads a pod.
+func (e *Engine) get(ctx context.Context, name string) (podInfo, error) {
+	var p podInfo
+	err := e.callJSON(ctx, http.MethodGet, "/"+url.PathEscape(name), nil, "", &p)
+	return p, err
+}
+
+// waitRunning waits for a pod's job container to run.
+//
+// Args:
+//
+//	ctx: its context.
+//	name: the pod.
+//
+// Errors:
+//
+//	When it ended first, is stuck (an image it cannot pull), or takes longer than startTimeout.
+func (e *Engine) waitRunning(ctx context.Context, name string) error {
+	deadline := time.Now().Add(startTimeout)
+	for {
+		p, err := e.get(ctx, name)
+		if err != nil {
+			return err
+		}
+		for _, c := range append(p.Status.InitContainerStatuses, p.Status.ContainerStatuses...) {
+			if w := c.State.Waiting; w != nil && stuck[w.Reason] {
+				return fmt.Errorf("its %s container cannot start: %s: %s", c.Name, w.Reason, w.Message)
+			}
+			if t := c.State.Terminated; t != nil && t.ExitCode != 0 {
+				return fmt.Errorf("its %s container ended at once (status %d, %s)", c.Name, t.ExitCode, t.Reason)
+			}
+			if c.Name == "job" && c.State.Running != nil {
+				return nil
+			}
+		}
+		if p.Status.Phase == "Succeeded" || p.Status.Phase == "Failed" {
+			return fmt.Errorf("it ended before its job came (%s %s)", p.Status.Phase, p.Status.Reason)
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("it did not start in %s", startTimeout)
+		}
+		time.Sleep(pollEvery)
+	}
+}
+
+// Start starts a job's pod: created, waited for until its job container runs, its stdin
+// attached and the job written on it. A pod that cannot be started is removed.
+func (e *Engine) Start(ctx context.Context, spec engine.Spec, stdin io.Reader) (string, error) {
+	var created podInfo
+	if err := e.callJSON(ctx, http.MethodPost, "", e.pod(spec), "application/json", &created); err != nil {
+		return "", err
+	}
+	name := created.Metadata.Name
+	err := e.waitRunning(ctx, name)
+	if err == nil {
+		err = e.attach(ctx, name, stdin)
+	}
+	if err != nil {
+		_ = e.Remove(context.WithoutCancel(ctx), name)
+		return "", fmt.Errorf("the job's pod %s: %v", name, err)
+	}
+	return name, nil
+}
+
+// attach writes the job on a pod's stdin, through the API's attach websocket: each message its
+// channel first (0 for stdin) ; the stdin closed after it (a v5 close, else the socket's end,
+// which ends a stdinOnce stdin).
+//
+// Args:
+//
+//	ctx: its context.
+//	name: the pod.
+//	stdin: the job.
+//
+// Errors:
+//
+//	When it cannot be attached or written.
+func (e *Engine) attach(ctx context.Context, name string, stdin io.Reader) error {
+	h, err := e.headers()
+	if err != nil {
+		return err
+	}
+	target := "ws" + strings.TrimPrefix(e.cfg.API, "http") + "/api/v1/namespaces/" + url.PathEscape(e.cfg.Namespace) + "/pods/" + url.PathEscape(name) + "/attach?container=job&stdin=true"
+	conn, _, err := websocket.Dial(ctx, target, &websocket.DialOptions{HTTPClient: e.client, HTTPHeader: h, Subprotocols: []string{"v5.channel.k8s.io", "v4.channel.k8s.io"}})
+	if err != nil {
+		return fmt.Errorf("its stdin cannot be attached: %v", err)
+	}
+	defer conn.CloseNow()
+	// what the API says back (its status channel) read, so the socket's closing is heard
+	go func() {
+		for {
+			if _, _, err := conn.Read(ctx); err != nil {
+				return
+			}
+		}
+	}()
+	// each message: its channel (0, stdin), then a part of the job ; after the last one, a v5
+	// socket's close of the stdin channel (255, 0)
+	v5 := conn.Subprotocol() == "v5.channel.k8s.io"
+	buf := make([]byte, 32*1024+1)
+	for eof := false; !eof; {
+		n, rerr := stdin.Read(buf[1:])
+		if rerr != nil && rerr != io.EOF {
+			return fmt.Errorf("the job cannot be read: %v", rerr)
+		}
+		eof = rerr == io.EOF
+		var msgs [][]byte
+		if n > 0 {
+			msgs = append(msgs, buf[:n+1])
+		}
+		if eof && v5 {
+			msgs = append(msgs, []byte{255, 0})
+		}
+		for _, m := range msgs {
+			if err := conn.Write(ctx, websocket.MessageBinary, m); err != nil {
+				return fmt.Errorf("the job cannot be written to its pod: %v", err)
+			}
+		}
+	}
+	return conn.Close(websocket.StatusNormalClosure, "")
+}
+
+// Logs reads a pod's job container's output from its start, followed to its end.
+func (e *Engine) Logs(ctx context.Context, name string) (io.ReadCloser, error) {
+	res, err := e.call(ctx, http.MethodGet, "/"+url.PathEscape(name)+"/log?container=job&follow=true", nil, "")
+	if err != nil {
+		return nil, err
+	}
+	return res.Body, nil
+}
+
+// State says how a pod is: running while pending or running, its job container's exit code once
+// it ended.
+func (e *Engine) State(ctx context.Context, name string) (engine.State, error) {
+	p, err := e.get(ctx, name)
+	if err != nil {
+		return engine.State{}, err
+	}
+	st := engine.State{Running: p.Status.Phase == "Pending" || p.Status.Phase == "Running"}
+	for _, c := range p.Status.ContainerStatuses {
+		if c.Name == "job" && c.State.Terminated != nil {
+			st.ExitCode = c.State.Terminated.ExitCode
+		}
+	}
+	return st, nil
+}
+
+// Stop stops a pod: its active deadline lowered to a second, so the kubelet sends its job a
+// SIGTERM, then a SIGKILL after StopSeconds, and keeps the pod.
+func (e *Engine) Stop(ctx context.Context, name string) error {
+	return e.callJSON(ctx, http.MethodPatch, "/"+url.PathEscape(name), map[string]any{"spec": map[string]any{"activeDeadlineSeconds": 1}}, "application/strategic-merge-patch+json", nil)
+}
+
+// Remove removes a pod at once ; one gone already is no error.
+func (e *Engine) Remove(ctx context.Context, name string) error {
+	err := e.callJSON(ctx, http.MethodDelete, "/"+url.PathEscape(name)+"?gracePeriodSeconds=0", nil, "", nil)
+	if notFound(err) {
+		return nil
+	}
+	return err
+}
+
+// List finds the Runner's jobs' pods, running or ended, by their labels.
+func (e *Engine) List(ctx context.Context) ([]engine.Found, error) {
+	var list struct {
+		Items []podInfo `json:"items"`
+	}
+	if err := e.callJSON(ctx, http.MethodGet, "?labelSelector="+url.QueryEscape(LabelRunner+"="+labelValue(e.cfg.Runner)), nil, "", &list); err != nil {
+		return nil, err
+	}
+	var found []engine.Found
+	for _, p := range list.Items {
+		if id, err := strconv.ParseInt(p.Metadata.Labels[LabelJob], 10, 64); err == nil && id > 0 {
+			found = append(found, engine.Found{ID: p.Metadata.Name, JobID: id})
+		}
+	}
+	return found, nil
+}

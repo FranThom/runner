@@ -14,6 +14,7 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -21,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ansibleforms/runner/internal/settings"
 	"github.com/ansibleforms/runner/internal/shutdown"
 	"github.com/ansibleforms/runner/internal/version"
 )
@@ -291,6 +293,43 @@ func TestRunNoBinary(t *testing.T) {
 	executable = func() (string, error) { return "", errors.New("no /proc") }
 	if code, _, errs := output(t, "run"); code != 1 || !strings.Contains(errs, "own binary cannot be found") {
 		t.Errorf("exit %d, %q", code, errs)
+	}
+}
+
+// TestRunKubernetes checks run refuses to start on Kubernetes outside a pod.
+func TestRunKubernetes(t *testing.T) {
+	runEnv(t, "inbound")
+	t.Setenv("RTE_ENGINE", "kubernetes")
+	t.Setenv("KUBERNETES_SERVICE_HOST", "")
+	if code, _, errs := output(t, "run"); code != 1 || !strings.Contains(errs, "engine kubernetes cannot be reached") {
+		t.Errorf("exit %d, %q", code, errs)
+	}
+}
+
+// TestNewEngine checks the engine RTE_ENGINE names: Docker's socket, or the cluster of the pod's
+// service account (its certificate authority one, or none).
+func TestNewEngine(t *testing.T) {
+	t.Setenv("RTE_ENGINE", "podman")
+	t.Setenv("RTE_ENGINE_SOCKET", "/x.sock")
+	if _, where, err := newEngine("/bin/runner"); err != nil || where != "/x.sock" {
+		t.Errorf("podman: %s %v", where, err)
+	}
+	t.Setenv("RTE_ENGINE", "kubernetes")
+	t.Setenv("KUBERNETES_SERVICE_HOST", "10.96.0.1")
+	t.Setenv("KUBERNETES_SERVICE_PORT", "443")
+	t.Setenv("RTE_NAMESPACE", "jobs")
+	was := settings.ServiceAccount
+	defer func() { settings.ServiceAccount = was }()
+	settings.ServiceAccount = t.TempDir()
+	srv := httptest.NewTLSServer(http.NotFoundHandler())
+	srv.Close()
+	_ = os.WriteFile(filepath.Join(settings.ServiceAccount, "ca.crt"), pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw}), 0o600)
+	if _, where, err := newEngine(""); err != nil || where != "https://10.96.0.1:443, namespace jobs" {
+		t.Errorf("kubernetes: %s %v", where, err)
+	}
+	_ = os.WriteFile(filepath.Join(settings.ServiceAccount, "ca.crt"), []byte("no certificate"), 0o600)
+	if _, _, err := newEngine(""); err == nil {
+		t.Error("a certificate authority without a certificate")
 	}
 }
 

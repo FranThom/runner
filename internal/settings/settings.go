@@ -12,6 +12,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"github.com/ansibleforms/runner/internal/version"
 )
 
 // ─── where it keeps its files ─────────────────────────────────────────────────
@@ -239,16 +241,66 @@ func Image() string {
 	return "ghcr.io/ansibleforms/ansibleforms-rte-core:7"
 }
 
-// Engine is what runs the jobs' containers (RTE_ENGINE): docker or podman.
+// Engine is what runs the jobs' containers (RTE_ENGINE): docker, podman or kubernetes.
 //
 // Returns:
 //
-//	The engine, docker by default.
+//	The engine: kubernetes by default in a pod (KUBERNETES_SERVICE_HOST set), else docker.
 func Engine() string {
 	if v := strings.ToLower(strings.TrimSpace(os.Getenv("RTE_ENGINE"))); v != "" {
 		return v
 	}
+	if os.Getenv("KUBERNETES_SERVICE_HOST") != "" {
+		return "kubernetes"
+	}
 	return "docker"
+}
+
+// ServiceAccount is the folder of a pod's service account.
+var ServiceAccount = "/var/run/secrets/kubernetes.io/serviceaccount"
+
+// Namespace is the namespace of the jobs' pods (RTE_NAMESPACE).
+//
+// Returns:
+//
+//	The namespace: the Runner's own pod's by default, else default.
+func Namespace() string {
+	if v := strings.TrimSpace(os.Getenv("RTE_NAMESPACE")); v != "" {
+		return v
+	}
+	if raw, err := os.ReadFile(filepath.Join(ServiceAccount, "namespace")); err == nil && strings.TrimSpace(string(raw)) != "" {
+		return strings.TrimSpace(string(raw))
+	}
+	return "default"
+}
+
+// RunnerImage is the Runner's own image, which a job's pod copies its binary from
+// (RTE_RUNNER_IMAGE).
+//
+// Returns:
+//
+//	The image, ghcr.io/ansibleforms/ansibleforms-rte-runner of the Runner's version by default.
+func RunnerImage() string {
+	if v := strings.TrimSpace(os.Getenv("RTE_RUNNER_IMAGE")); v != "" {
+		return v
+	}
+	return "ghcr.io/ansibleforms/ansibleforms-rte-runner:" + version.App
+}
+
+// PullSecrets are the image pull secrets of the jobs' pods (RTE_IMAGE_PULL_SECRETS, a comma
+// separated list).
+//
+// Returns:
+//
+//	The secrets' names ; none by default.
+func PullSecrets() []string {
+	var names []string
+	for _, n := range strings.Split(os.Getenv("RTE_IMAGE_PULL_SECRETS"), ",") {
+		if n = strings.TrimSpace(n); n != "" {
+			names = append(names, n)
+		}
+	}
+	return names
 }
 
 // EngineSocket is the engine's unix socket: RTE_ENGINE_SOCKET, else DOCKER_HOST (docker) or
@@ -429,8 +481,8 @@ func Problems() []string {
 	default:
 		problems = append(problems, fmt.Sprintf("RTE_MODE=%q is not a mode: set outbound or inbound", Mode()))
 	}
-	if e := Engine(); e != "docker" && e != "podman" {
-		problems = append(problems, fmt.Sprintf("RTE_ENGINE=%q is not an engine: set docker or podman", e))
+	if e := Engine(); e != "docker" && e != "podman" && e != "kubernetes" {
+		problems = append(problems, fmt.Sprintf("RTE_ENGINE=%q is not an engine: set docker, podman or kubernetes", e))
 	}
 	if len(Token()) < 16 {
 		problems = append(problems, "set RTE_TOKEN (at least 16 characters)")

@@ -135,12 +135,50 @@ jobs:
           CGO_ENABLED=0 go build -trimpath -o "$AF_RUNNER_BINARY" .
           go test -tags integration -count=1 -v -run TestRealPlaybook ./internal/engine/docker
 
+  # A real playbook in a real job's pod on a kind cluster, as the Runner's service account with
+  # the Role of deploy/kubernetes-rbac.yaml: the Runner's image built and loaded, its binary
+  # copied into the pod by the init container, the job written on the pod's stdin through the
+  # API ; one job ends successfully, one stopped ends as aborted (the integration tag).
+  kubernetes:
+    name: Playbook (kubernetes)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - uses: helm/kind-action@v1
+        with:
+          cluster_name: af-runner
+
+      - name: The Runner's image, and its service account
+        run: |
+          set -euo pipefail
+          docker build -t af-ci/ansibleforms-rte-runner:ci .
+          kind load docker-image af-ci/ansibleforms-rte-runner:ci --name af-runner
+          kubectl apply -f deploy/kubernetes-rbac.yaml
+          kubectl create token af-runner --duration 1h > "$RUNNER_TEMP/token"
+          kubectl config view --raw -o jsonpath='{.clusters[0].cluster.certificate-authority-data}' | base64 -d > "$RUNNER_TEMP/ca.crt"
+          echo "AF_K8S_API=$(kubectl config view --minify -o jsonpath='{.clusters[0].cluster.server}')" >> "$GITHUB_ENV"
+
+      - name: Run a playbook
+        env:
+          AF_K8S_TOKEN_FILE: ${{ runner.temp }}/token
+          AF_K8S_CA: ${{ runner.temp }}/ca.crt
+          AF_RUNNER_IMAGE: af-ci/ansibleforms-rte-runner:ci
+          RTE_IMAGE: ghcr.io/ansibleforms/ansibleforms-rte-core:7
+        run: go test -tags integration -count=1 -v -run TestRealPlaybook ./internal/engine/kubernetes
+
+      - name: The pods, when it failed
+        if: failure()
+        run: kubectl get pods -o wide && kubectl describe pods
+
   # The one check the ruleset requires, so a job added later is covered without
   # changing the ruleset. This passes only when every job did.
   passed:
     name: CI passed
     if: always()
-    needs: [test, image, playbook]
+    needs: [test, image, playbook, kubernetes]
     runs-on: ubuntu-latest
     steps:
       - name: Every job passed
