@@ -226,6 +226,19 @@ func MetricsToken() string { return os.Getenv("METRICS_TOKEN") }
 
 // ─── a playbook's run ─────────────────────────────────────────────────────────
 
+// Image is the RTE image a job's container runs (RTE_IMAGE): python and ansible-core in it.
+//
+// Returns:
+//
+//	The image, ghcr.io/ansibleforms/ansibleforms-rte-core of the Runner's major version by
+//	default.
+func Image() string {
+	if v := strings.TrimSpace(os.Getenv("RTE_IMAGE")); v != "" {
+		return v
+	}
+	return "ghcr.io/ansibleforms/ansibleforms-rte-core:7"
+}
+
 // ProcessMaxBuffer is the most of a playbook's stream stored (PROCESS_MAX_BUFFER), 50 MiB by
 // default.
 //

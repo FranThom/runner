@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"os/exec"
@@ -24,14 +25,13 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/ansibleforms/runner/internal/ansible"
+	"github.com/ansibleforms/runner/internal/engine"
 	"github.com/ansibleforms/runner/internal/files"
+	"github.com/ansibleforms/runner/internal/jobstream"
 	"github.com/ansibleforms/runner/internal/logger"
-	"github.com/ansibleforms/runner/internal/mask"
-	"github.com/ansibleforms/runner/internal/output"
 	"github.com/ansibleforms/runner/internal/settings"
 	"github.com/ansibleforms/runner/internal/shutdown"
 	"github.com/ansibleforms/runner/internal/socket"
@@ -48,10 +48,9 @@ var (
 	loadavg = "/proc/loadavg"
 	// ansibleCommand is the command that says ansible-core's version.
 	ansibleCommand = []string{"ansible-playbook", "--version"}
-	// runPlaybook runs a job's playbook.
-	runPlaybook = ansible.Run
-	// kill signals a process group.
-	kill = syscall.Kill
+	// retryLogs is how long the Runner waits before it reads a container's logs again, once
+	// their stream dropped.
+	retryLogs = time.Second
 )
 
 // A cancel that comes before its job is kept a minute, a thousand at most.
@@ -66,11 +65,9 @@ const (
 type job struct {
 	spool   *socket.Spool
 	running bool
-	// abort tells it was cancelled ; pid is its playbook's process while it runs.
-	abort bool
-	pid   int
-	// mask masks its secrets in what it sends.
-	mask *mask.Job
+	// abort tells it was cancelled ; container is its container once started.
+	abort     bool
+	container string
 }
 
 // Runner is the Runner's state: its socket to the controller, the jobs it holds, and the settings
@@ -89,6 +86,19 @@ type Runner struct {
 	cancels map[int64]time.Time
 	// cache keeps the files the controller sends for the jobs.
 	cache *files.Cache
+	// engine starts the jobs' containers.
+	engine engine.Engine
+}
+
+// SetEngine gives the Runner the engine of its jobs' containers.
+//
+// Args:
+//
+//	e: the engine.
+func (r *Runner) SetEngine(e engine.Engine) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.engine = e
 }
 
 // SetCache gives the Runner the cache of its jobs' files.
@@ -534,7 +544,7 @@ func (r *Runner) onRun(s *socket.Session, msg socket.Message) {
 	case r.maxJobs() > 0 && len(r.running()) >= r.maxJobs():
 		refuse("this runner runs "+strconv.Itoa(len(r.running()))+" jobs already (RTE_MAX_JOBS)", true)
 	default:
-		var sec ansible.Secrets
+		var sec json.RawMessage
 		if err := socket.OpenJobSecrets(msg["sealed"], settings.Token(), id, &sec); err != nil {
 			refuse(err.Error(), false)
 			return
@@ -544,7 +554,7 @@ func (r *Runner) onRun(s *socket.Session, msg socket.Message) {
 }
 
 // start takes a job: its entry (its spool kept when it has one), a cancel that came first, its
-// claim, and its run in the background. The caller holds the lock.
+// claim, and its run in a container of its own in the background. The caller holds the lock.
 //
 // Args:
 //
@@ -552,13 +562,13 @@ func (r *Runner) onRun(s *socket.Session, msg socket.Message) {
 //	id: the job.
 //	msg: the run message.
 //	sec: its secrets.
-func (r *Runner) start(s *socket.Session, id int64, msg socket.Message, sec ansible.Secrets) {
+func (r *Runner) start(s *socket.Session, id int64, msg socket.Message, sec json.RawMessage) {
 	j := r.jobs[id]
 	if j == nil {
 		j = &job{spool: socket.OpenSpool(settings.SpoolDir(), id)}
 		r.jobs[id] = j
 	}
-	j.running, j.abort, j.pid, j.mask = true, false, 0, &mask.Job{}
+	j.running, j.abort, j.container = true, false, ""
 	if until, ok := r.cancels[id]; ok {
 		delete(r.cancels, id)
 		if time.Now().Before(until) {
@@ -570,25 +580,12 @@ func (r *Runner) start(s *socket.Session, id int64, msg socket.Message, sec ansi
 	logger.Notice("Runner: running job %d", id)
 	spec, _ := msg["job"].(map[string]any)
 	paths, _ := msg["paths"].(map[string]any)
-	files, _ := msg["files"].(map[string]any)
-	pj := ansible.Job{ID: id, Extravars: extravarsOf(spec["extravars"]), LastOrder: asInt(spec["lastOrder"]), Mask: j.mask,
-		PlaybookDir: playbookDir(paths, "", false), InventoryRoots: inventoryRoots(paths)}
-	io := &jobIO{r: r, id: id}
-	transfer := r.effective()["files"] == "transfer" && (files["playbooks"] != nil || len(asList(files["inventories"])) > 0)
-	cache := r.cache
+	given, _ := msg["files"].(map[string]any)
+	h := jobstream.Header{ID: id, Extravars: extravarsOf(spec["extravars"]), LastOrder: asInt(spec["lastOrder"]), Secrets: sec}
+	transfer := r.effective()["files"] == "transfer" && (given["playbooks"] != nil || len(asList(given["inventories"])) > 0)
+	cache, eng := r.cache, r.engine
 	go func() {
-		ready := true
-		if transfer {
-			folder, err := r.fetchFiles(cache, id, files, paths, &pj)
-			defer cache.Release(folder)
-			if err != nil {
-				io.End(pj.LastOrder+1, "stderr", "failed", "[ERROR]: "+err.Error(), map[string]any{})
-				ready = false
-			}
-		}
-		if ready {
-			runPlaybook(pj, sec, io)
-		}
+		r.run(j, h, paths, given, transfer, cache, eng)
 		r.mu.Lock()
 		defer r.mu.Unlock()
 		j.running = false
@@ -599,31 +596,161 @@ func (r *Runner) start(s *socket.Session, id int64, msg socket.Message, sec ansi
 	}()
 }
 
-// fetchFiles fetches a job's files from the controller and unpacks them into a folder of its own:
-// its playbooks, its inventories ; its playbook's folder and inventories then those.
+// emit adds an item to a job's spool and sends it.
+//
+// Args:
+//
+//	j: the job.
+//	id: its id.
+//	item: { kind, ... }.
+func (r *Runner) emit(j *job, id int64, item socket.Item) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	j.spool.Append(item)
+	r.pump(id)
+}
+
+// run runs a job in a container: its folders gathered (fetched from the controller, or the local
+// ones), the job streamed in, its lines read as the container's logs and relayed as its items,
+// read again after a drop ; the container removed once it ended. A job that cannot run ends with
+// its error.
+//
+// Args:
+//
+//	j: the job.
+//	h: its header, its folders filled here.
+//	paths: the run message's paths.
+//	given: the run message's files.
+//	transfer: tells its files are fetched from the controller.
+//	cache: the cache of the jobs' files.
+//	eng: the engine.
+func (r *Runner) run(j *job, h jobstream.Header, paths, given map[string]any, transfer bool, cache *files.Cache, eng engine.Engine) {
+	fail := func(message string) {
+		r.emit(j, h.ID, socket.Item{"kind": "end", "order": h.LastOrder + 1, "stream": "stderr", "status": "failed", "message": message, "artifacts": map[string]any{}})
+	}
+	if eng == nil {
+		fail("[ERROR]: this runner has no container engine to run the job in: set RTE_ENGINE")
+		return
+	}
+
+	// step 1 : its folders, by their name in the stream
+	folders := map[string]string{}
+	if transfer {
+		folder, playbooks, inventories, err := r.fetchFiles(cache, h.ID, given)
+		defer cache.Release(folder)
+		if err != nil {
+			fail("[ERROR]: " + err.Error())
+			return
+		}
+		if playbooks != "" {
+			folders["playbook"] = playbooks
+			h.Playbook = "playbook"
+		} else if b, _ := paths["playbookRoot"].(bool); b {
+			repo, _ := paths["playbookRepo"].(string)
+			fail(fmt.Sprintf("[ERROR]: playbookRepository '%s' is not a repository used for playbooks", repo))
+			return
+		}
+		for i, inv := range inventories {
+			name := fmt.Sprintf("inventory-%d", i)
+			folders[name] = inv.Dir
+			h.Inventories = append(h.Inventories, jobstream.Inventory{Repository: inv.Repository, Folder: name})
+		}
+	}
+	if h.Playbook == "" {
+		root, err := playbookDir(paths, "", false)("")
+		if err != nil {
+			fail("[ERROR]: " + err.Error())
+			return
+		}
+		folders["playbook"] = root
+		h.Playbook = "playbook"
+	}
+	if len(h.Inventories) == 0 {
+		for i, inv := range inventoryRoots(paths) {
+			name := fmt.Sprintf("inventory-%d", i)
+			folders[name] = inv.Dir
+			h.Inventories = append(h.Inventories, jobstream.Inventory{Repository: inv.Repository, Folder: name})
+		}
+	}
+
+	// step 2 : the container, the job on its stdin
+	ctx := context.Background()
+	in, out := io.Pipe()
+	go func() { out.CloseWithError(jobstream.WriteJob(out, h, folders)) }()
+	id, err := eng.Start(ctx, engine.Spec{JobID: h.ID, Image: settings.Image()}, in)
+	in.Close()
+	if err != nil {
+		fail("[ERROR]: the job's container could not start: " + err.Error())
+		return
+	}
+	defer func() { _ = eng.Remove(ctx, id) }()
+	r.mu.Lock()
+	j.container = id
+	abort := j.abort
+	r.mu.Unlock()
+	if abort {
+		go func() { _ = eng.Stop(ctx, id) }()
+	}
+
+	// step 3 : its lines, as its items, read again after a drop
+	rd := &jobstream.Reader{}
+	ended := false
+	relay := func(item map[string]any) {
+		if item["kind"] == "started" {
+			item["host"] = settings.NodeID()
+		}
+		if item["kind"] == "end" {
+			ended = true
+		}
+		r.emit(j, h.ID, socket.Item(item))
+	}
+	for {
+		if logs, err := eng.Logs(ctx, id); err == nil {
+			_ = rd.Read(logs, relay)
+			logs.Close()
+		}
+		if ended {
+			return
+		}
+		st, err := eng.State(ctx, id)
+		if err != nil || !st.Running {
+			// its last lines, said after its logs were last read
+			if logs, err := eng.Logs(ctx, id); err == nil {
+				_ = rd.Read(logs, relay)
+				logs.Close()
+			}
+			if !ended {
+				fail(fmt.Sprintf("[ERROR]: the job's container ended without the job's end (status %d)", st.ExitCode))
+			}
+			return
+		}
+		time.Sleep(retryLogs)
+	}
+}
+
+// fetchFiles fetches a job's files from the controller and unpacks them into a folder of its own.
 //
 // Args:
 //
 //	cache: the cache of the jobs' files.
 //	id: the job.
 //	given: the run message's files ({ playbooks: { hash }, inventories: [{ repository, hash }] }).
-//	paths: the run message's paths.
-//	pj: the job ; its folders set.
 //
 // Returns:
 //
-//	The job's folder, to release once it ran ; empty when none was made.
+//	The job's folder (to release once it ran, empty when none was made), its playbooks' folder
+//	(empty when none was sent), and its inventories' folders.
 //
 // Errors:
 //
 //	When the files cannot be fetched or unpacked.
-func (r *Runner) fetchFiles(cache *files.Cache, id int64, given, paths map[string]any, pj *ansible.Job) (string, error) {
+func (r *Runner) fetchFiles(cache *files.Cache, id int64, given map[string]any) (string, string, []ansible.Root, error) {
 	if cache == nil {
-		return "", errors.New("this runner has no cache for the job's files")
+		return "", "", nil, errors.New("this runner has no cache for the job's files")
 	}
 	folder, err := cache.JobFolder(id)
 	if err != nil {
-		return "", err
+		return "", "", nil, err
 	}
 	ask := func(h string) bool {
 		r.mu.Lock()
@@ -634,25 +761,21 @@ func (r *Runner) fetchFiles(cache *files.Cache, id int64, given, paths map[strin
 	if pb, _ := given["playbooks"].(map[string]any); pb != nil {
 		h, _ := pb["hash"].(string)
 		if playbooks, err = cache.Checkout(h, ask, filepath.Join(folder, "playbooks")); err != nil {
-			return folder, err
+			return folder, "", nil, err
 		}
 	}
-	pj.PlaybookDir = playbookDir(paths, playbooks, true)
-	if list := asList(given["inventories"]); len(list) > 0 {
-		var roots []ansible.Root
-		for i, v := range list {
-			inv, _ := v.(map[string]any)
-			h, _ := inv["hash"].(string)
-			repo, _ := inv["repository"].(string)
-			dir, err := cache.Checkout(h, ask, filepath.Join(folder, fmt.Sprintf("inventory-%d", i)))
-			if err != nil {
-				return folder, err
-			}
-			roots = append(roots, ansible.Root{Repository: repo, Dir: dir})
+	var roots []ansible.Root
+	for i, v := range asList(given["inventories"]) {
+		inv, _ := v.(map[string]any)
+		h, _ := inv["hash"].(string)
+		repo, _ := inv["repository"].(string)
+		dir, err := cache.Checkout(h, ask, filepath.Join(folder, fmt.Sprintf("inventory-%d", i)))
+		if err != nil {
+			return folder, "", nil, err
 		}
-		pj.InventoryRoots = roots
+		roots = append(roots, ansible.Root{Repository: repo, Dir: dir})
 	}
-	return folder, nil
+	return folder, playbooks, roots, nil
 }
 
 // extravarsOf reads a job's extra vars: an object, or its JSON text.
@@ -798,104 +921,13 @@ func (r *Runner) onCancel(msg socket.Message) {
 		return
 	}
 	j.abort = true
-	if j.pid > 0 {
-		if err := kill(-j.pid, syscall.SIGTERM); err != nil {
-			logger.Debug("Runner: could not signal job %d: %v", id, err)
-		}
+	if cid, eng := j.container, r.engine; cid != "" && eng != nil {
+		go func() {
+			if err := eng.Stop(context.Background(), cid); err != nil {
+				logger.Debug("Runner: could not stop the container of job %d: %v", id, err)
+			}
+		}()
 	}
-}
-
-// ─── a job's items ────────────────────────────────────────────────────────────
-
-// jobIO turns what a run does into its job's items, their secrets masked.
-type jobIO struct {
-	r  *Runner
-	id int64
-}
-
-// emit adds an item to the job's spool and sends it.
-//
-// Args:
-//
-//	item: { kind, ... }.
-func (o *jobIO) emit(item socket.Item) {
-	o.r.mu.Lock()
-	defer o.r.mu.Unlock()
-	if j := o.r.jobs[o.id]; j != nil {
-		j.spool.Append(item)
-		o.r.pump(o.id)
-	}
-}
-
-// masker is the job's mask.
-//
-// Returns:
-//
-//	The mask.
-func (o *jobIO) masker() *mask.Job {
-	o.r.mu.Lock()
-	defer o.r.mu.Unlock()
-	return o.r.jobs[o.id].mask
-}
-
-// Output sends an output record.
-func (o *jobIO) Output(rec output.Record) {
-	o.emit(socket.Item{"kind": "output", "record": map[string]any{"output": o.masker().Text(rec.Output), "output_type": rec.Stream, "job_id": o.id, "order": rec.Order}})
-}
-
-// Events sends a batch of events.
-func (o *jobIO) Events(batch []map[string]any) {
-	masked := make([]any, len(batch))
-	for i, e := range batch {
-		masked[i] = o.masker().Deep(e)
-	}
-	o.emit(socket.Item{"kind": "events", "events": masked})
-}
-
-// Log sends the job's log file.
-func (o *jobIO) Log(content string) {
-	o.emit(socket.Item{"kind": "log", "content": o.masker().Text(content)})
-}
-
-// Started says the playbook started.
-func (o *jobIO) Started(pid int) {
-	o.r.mu.Lock()
-	j := o.r.jobs[o.id]
-	j.pid = pid
-	abort := j.abort
-	o.r.mu.Unlock()
-	o.emit(socket.Item{"kind": "started", "pid": pid, "host": settings.NodeID()})
-	// a cancel that came before it started : stopped at once
-	if abort {
-		_ = kill(-pid, syscall.SIGTERM)
-	}
-}
-
-// Exited says the playbook ended.
-func (o *jobIO) Exited() {
-	o.r.mu.Lock()
-	o.r.jobs[o.id].pid = 0
-	o.r.mu.Unlock()
-	o.emit(socket.Item{"kind": "exited"})
-}
-
-// End ends the job.
-func (o *jobIO) End(order int64, stream, status, message string, artifacts map[string]any) {
-	o.emit(socket.Item{"kind": "end", "order": order, "stream": stream, "status": status, "message": o.masker().Text(message), "artifacts": artifacts})
-}
-
-// AbortRequested tells whether the job was cancelled.
-func (o *jobIO) AbortRequested() bool {
-	o.r.mu.Lock()
-	defer o.r.mu.Unlock()
-	return o.r.jobs[o.id].abort
-}
-
-// ResetAbort clears the job's cancel.
-func (o *jobIO) ResetAbort() {
-	o.r.mu.Lock()
-	defer o.r.mu.Unlock()
-	o.r.jobs[o.id].abort = false
 }
 
 // toNumberText says a JSON value that should be a number.

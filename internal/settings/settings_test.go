@@ -108,6 +108,14 @@ func TestHTTPSAndMetrics(t *testing.T) {
 func TestRunSettings(t *testing.T) {
 	t.Setenv("PROCESS_MAX_BUFFER", "")
 	t.Setenv("MASK_EXTRAVARS_REGEX", "")
+	t.Setenv("RTE_IMAGE", "")
+	if Image() != "ghcr.io/ansibleforms/ansibleforms-rte-core:7" {
+		t.Error("the image's default")
+	}
+	t.Setenv("RTE_IMAGE", " my/rte:1 ")
+	if Image() != "my/rte:1" {
+		t.Error("RTE_IMAGE")
+	}
 	if ProcessMaxBuffer() != 50*1024*1024 || MaskRegex() != "password|secret|token" {
 		t.Error("defaults")
 	}

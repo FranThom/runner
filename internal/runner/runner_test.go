@@ -7,20 +7,23 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/coder/websocket"
 
-	"github.com/ansibleforms/runner/internal/ansible"
+	"github.com/ansibleforms/runner/internal/engine"
 	"github.com/ansibleforms/runner/internal/files"
-	"github.com/ansibleforms/runner/internal/output"
+	"github.com/ansibleforms/runner/internal/jobstream"
 	"github.com/ansibleforms/runner/internal/socket"
 )
 
@@ -432,6 +435,132 @@ func TestResumeSpoolsUnreadable(t *testing.T) {
 	}
 }
 
+// ─── a fake engine ────────────────────────────────────────────────────────────
+
+// lockedBuffer is a buffer written and read from several goroutines.
+type lockedBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (l *lockedBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+func (l *lockedBuffer) bytes() []byte {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append([]byte(nil), l.b.Bytes()...)
+}
+
+// container is a fake job's container.
+type container struct {
+	logs    *lockedBuffer
+	state   engine.State
+	stopped chan struct{}
+	header  jobstream.Header
+	folder  string
+	// exit is the exit code its script gives it.
+	exit int
+}
+
+// fakeEngine runs its containers as goroutines: the job read from their stdin, the agent played
+// by script, its lines their logs.
+type fakeEngine struct {
+	mu         sync.Mutex
+	n          int
+	containers map[string]*container
+	removed    []string
+	stops      []string
+	startErr   error
+	stopErr    error
+	logsErrs   int
+	script     func(c *container, w *jobstream.Writer)
+}
+
+// newEngine makes a fake engine.
+func newEngine(script func(c *container, w *jobstream.Writer)) *fakeEngine {
+	return &fakeEngine{containers: map[string]*container{}, script: script}
+}
+
+// set changes the engine's knobs under its lock.
+func (e *fakeEngine) set(change func()) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	change()
+}
+
+func (e *fakeEngine) Start(_ context.Context, spec engine.Spec, stdin io.Reader) (string, error) {
+	e.mu.Lock()
+	startErr := e.startErr
+	e.mu.Unlock()
+	if startErr != nil {
+		return "", startErr
+	}
+	dir, _ := os.MkdirTemp("", "fake_container_")
+	h, err := jobstream.ReadJob(stdin, dir)
+	if err != nil {
+		return "", err
+	}
+	e.mu.Lock()
+	e.n++
+	id := fmt.Sprintf("c%d", e.n)
+	c := &container{logs: &lockedBuffer{}, state: engine.State{Running: true}, stopped: make(chan struct{}), header: h, folder: dir}
+	e.containers[id] = c
+	e.mu.Unlock()
+	go func() {
+		e.script(c, jobstream.NewWriter(c.logs))
+		e.mu.Lock()
+		c.state = engine.State{ExitCode: c.exit}
+		e.mu.Unlock()
+	}()
+	return id, nil
+}
+
+func (e *fakeEngine) Logs(_ context.Context, id string) (io.ReadCloser, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.logsErrs > 0 {
+		e.logsErrs--
+		return nil, errors.New("the stream dropped")
+	}
+	return io.NopCloser(bytes.NewReader(e.containers[id].logs.bytes())), nil
+}
+
+func (e *fakeEngine) State(_ context.Context, id string) (engine.State, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.containers[id].state, nil
+}
+
+func (e *fakeEngine) Stop(_ context.Context, id string) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.stops = append(e.stops, id)
+	select {
+	case <-e.containers[id].stopped:
+	default:
+		close(e.containers[id].stopped)
+	}
+	return e.stopErr
+}
+
+func (e *fakeEngine) Remove(_ context.Context, id string) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.removed = append(e.removed, id)
+	os.RemoveAll(e.containers[id].folder)
+	return nil
+}
+
+// counts says what the engine did.
+func (e *fakeEngine) counts() (int, int) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return len(e.stops), len(e.removed)
+}
+
 // ─── jobs run ─────────────────────────────────────────────────────────────────
 
 // sealed seals a job's secrets for the Runner, as the controller does.
@@ -457,63 +586,133 @@ func sealed(t *testing.T, id int64, secrets any) map[string]any {
 	return m
 }
 
-// TestRunJob checks a job handed over: claimed, its secrets opened, run with its extra vars and
-// paths, each of its run's calls an item, its secrets masked ; let go once ended and acked.
+// waitGone waits until the Runner lets a job go.
+func waitGone(r *Runner, id int64) {
+	for func() bool { r.mu.Lock(); defer r.mu.Unlock(); return r.jobs[id] != nil }() {
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// TestRunJob checks a job run in a container: its local folders and its secrets streamed in, its
+// lines relayed as its items (its host added to started), a cancel that came first stopping the
+// container, the container removed ; the job let go once ended and acked.
 func TestRunJob(t *testing.T) {
 	env(t)
 	t.Setenv("RTE_FILES", "local")
-	var signalled []int
-	wasRun, wasKill := runPlaybook, kill
-	defer func() { runPlaybook, kill = wasRun, wasKill }()
-	kill = func(pid int, _ syscall.Signal) error { signalled = append(signalled, pid); return nil }
-	got := make(chan ansible.Job, 1)
-	runPlaybook = func(j ansible.Job, sec ansible.Secrets, io ansible.IO) {
-		j.Mask.Add(sec.Ansible.Password)
-		got <- j
-		io.Started(4242)
-		io.Output(output.Record{Output: "pw is s3cret-pw", Stream: "stdout", Order: 8})
-		io.Events([]map[string]any{{"type": "ok", "result": "s3cret-pw"}})
-		io.Log("log s3cret-pw")
-		if io.AbortRequested() {
-			io.ResetAbort()
-		}
-		io.Exited()
-		io.End(9, "stdout", "success", "done s3cret-pw", map[string]any{"a": 1})
-	}
+	pbs, inv := t.TempDir(), t.TempDir()
+	_ = os.WriteFile(filepath.Join(pbs, "site.yml"), []byte("- hosts: all"), 0o644)
+	t.Setenv("ANSIBLE_PATH", pbs)
+	t.Setenv("INVENTORY_PATH", inv)
+	t.Setenv("RTE_IMAGE", "my/rte:1")
+	wasRetry := retryLogs
+	retryLogs = 5 * time.Millisecond
+	defer func() { retryLogs = wasRetry }()
+	eng := newEngine(func(c *container, w *jobstream.Writer) {
+		data, _ := os.ReadFile(filepath.Join(c.folder, c.header.Playbook, "site.yml"))
+		w.Write(map[string]any{"kind": "started", "pid": 9})
+		<-c.stopped
+		w.Write(map[string]any{"kind": "output", "record": map[string]any{"output": string(data) + " " + string(c.header.Secrets), "order": 8}})
+		w.Write(map[string]any{"kind": "end", "order": 9, "stream": "stderr", "status": "aborted"})
+	})
 	r, c, conn, _ := connected(t)
+	r.SetEngine(eng)
 	send(t, conn, socket.Message{"t": "welcome"})
 	send(t, conn, socket.Message{"t": "cancel", "jobId": 31})
 	send(t, conn, socket.Message{"t": "run", "jobId": 31, "contract": socket.SocketContract,
-		"sealed": sealed(t, 31, map[string]any{"ansible": map[string]any{"user": "u", "password": "s3cret-pw"}}),
+		"sealed": sealed(t, 31, map[string]any{"ansible": map[string]any{"user": "u"}}),
 		"job":    map[string]any{"extravars": `{"__playbook__":"site.yml"}`, "lastOrder": 7},
 		"paths":  map[string]any{"playbookRepo": nil, "inventoryRepos": []any{"inv", "../bad"}}})
 	if m := c.next(t, "claimed"); m["jobId"] != 31.0 {
 		t.Errorf("claimed %v", m)
 	}
-	j := <-got
-	if j.ID != 31 || j.LastOrder != 7 || j.Extravars["__playbook__"] != "site.yml" || len(j.InventoryRoots) != 2 {
-		t.Errorf("job %+v", j)
+	started := c.next(t, "item")["item"].(map[string]any)
+	out := c.next(t, "item")["item"].(map[string]any)
+	end := c.next(t, "item")["item"].(map[string]any)
+	if started["kind"] != "started" || started["host"] == nil || !strings.Contains(out["record"].(map[string]any)["output"].(string), `- hosts: all {"ansible":{"user":"u"}}`) || end["status"] != "aborted" {
+		t.Errorf("items %v %v %v", started, out, end)
 	}
-	kinds := []string{}
-	for i := 0; i < 6; i++ {
-		item := c.next(t, "item")["item"].(map[string]any)
-		kinds = append(kinds, item["kind"].(string))
-		if b, _ := json.Marshal(item); strings.Contains(string(b), "s3cret-pw") {
-			t.Errorf("a secret in %s", b)
+	for stops, removed := eng.counts(); removed == 0; stops, removed = eng.counts() {
+		_ = stops
+		time.Sleep(5 * time.Millisecond)
+	}
+	if stops, _ := eng.counts(); stops != 1 {
+		t.Errorf("%d stops", stops)
+	}
+	for func() bool { r.mu.Lock(); defer r.mu.Unlock(); return r.jobs[31].running }() {
+		time.Sleep(5 * time.Millisecond)
+	}
+	send(t, conn, socket.Message{"t": "ack", "jobId": 31, "seq": 3})
+	waitGone(r, 31)
+}
+
+// TestRunJobContainer checks a container's ends and drops: logs read again after a drop and while
+// it runs, a container that ends without the job's end, one that cannot start, no engine at all,
+// a cancel while it runs stopping it.
+func TestRunJobContainer(t *testing.T) {
+	env(t)
+	t.Setenv("RTE_FILES", "local")
+	t.Setenv("ANSIBLE_PATH", t.TempDir())
+	wasRetry := retryLogs
+	retryLogs = 5 * time.Millisecond
+	defer func() { retryLogs = wasRetry }()
+	r, c, conn, _ := connected(t)
+	send(t, conn, socket.Message{"t": "welcome"})
+	run := func(id int64) {
+		send(t, conn, socket.Message{"t": "run", "jobId": id, "contract": socket.SocketContract, "sealed": sealed(t, id, map[string]any{}), "job": map[string]any{"lastOrder": 2}})
+	}
+	end := func(id float64) map[string]any {
+		for {
+			m := c.next(t, "item")
+			if item := m["item"].(map[string]any); m["jobId"] == id && item["kind"] == "end" {
+				return item
+			}
 		}
 	}
-	if strings.Join(kinds, ",") != "started,output,events,log,exited,end" {
-		t.Errorf("items %v", kinds)
+	run(50)
+	if m := end(50)["message"].(string); !strings.Contains(m, "no container engine") {
+		t.Errorf("no engine: %s", m)
 	}
-	if len(signalled) != 1 || signalled[0] != -4242 {
-		t.Errorf("a cancel that came first stops the playbook once started: %v", signalled)
+	eng := newEngine(func(c *container, w *jobstream.Writer) {
+		switch c.header.ID {
+		case 51:
+			time.Sleep(30 * time.Millisecond)
+			w.Write(map[string]any{"kind": "end", "status": "success"})
+		case 52:
+			c.exit = 2
+		case 53:
+			<-c.stopped
+			w.Write(map[string]any{"kind": "end", "status": "aborted"})
+		}
+	})
+	eng.set(func() { eng.logsErrs = 1 })
+	r.SetEngine(eng)
+	run(51)
+	if item := end(51); item["status"] != "success" {
+		t.Errorf("read again: %v", item)
 	}
-	for !func() bool { r.mu.Lock(); defer r.mu.Unlock(); return !r.jobs[31].running }() {
+	run(52)
+	if m := end(52)["message"].(string); !strings.Contains(m, "ended without the job's end (status 2)") {
+		t.Errorf("no end: %s", m)
+	}
+	run(53)
+	for func() bool { r.mu.Lock(); defer r.mu.Unlock(); return r.jobs[53] == nil || r.jobs[53].container == "" }() {
 		time.Sleep(5 * time.Millisecond)
 	}
-	send(t, conn, socket.Message{"t": "ack", "jobId": 31, "seq": 6})
-	for func() bool { r.mu.Lock(); defer r.mu.Unlock(); return r.jobs[31] != nil }() {
-		time.Sleep(5 * time.Millisecond)
+	eng.set(func() { eng.stopErr = errors.New("gone already") })
+	send(t, conn, socket.Message{"t": "cancel", "jobId": 53})
+	if item := end(53); item["status"] != "aborted" {
+		t.Errorf("cancelled: %v", item)
+	}
+	eng.set(func() { eng.startErr = errors.New("no such image") })
+	run(54)
+	if m := end(54)["message"].(string); !strings.Contains(m, "could not start: no such image") {
+		t.Errorf("cannot start: %s", m)
+	}
+	t.Setenv("RTE_FILES", "transfer")
+	run(55)
+	send(t, conn, socket.Message{"t": "run", "jobId": 56, "contract": socket.SocketContract, "sealed": sealed(t, 56, map[string]any{}), "paths": map[string]any{"playbookRepo": "../x"}})
+	if m := end(56)["message"].(string); !strings.Contains(m, "Invalid repository name") {
+		t.Errorf("a playbook folder that is not one: %s", m)
 	}
 }
 
@@ -522,23 +721,32 @@ func TestRunJob(t *testing.T) {
 func TestRunJobAckedFirst(t *testing.T) {
 	env(t)
 	t.Setenv("RTE_FILES", "local")
-	wasRun := runPlaybook
-	defer func() { runPlaybook = wasRun }()
+	t.Setenv("ANSIBLE_PATH", t.TempDir())
 	release := make(chan struct{})
-	runPlaybook = func(j ansible.Job, sec ansible.Secrets, io ansible.IO) {
-		io.End(1, "stdout", "success", "ok", map[string]any{})
-		<-release
-	}
+	eng := newEngine(func(c *container, w *jobstream.Writer) {
+		w.Write(map[string]any{"kind": "end", "status": "success"})
+	})
 	r, c, conn, _ := connected(t)
+	r.SetEngine(&slowRemove{fakeEngine: eng, release: release})
 	send(t, conn, socket.Message{"t": "welcome"})
 	send(t, conn, socket.Message{"t": "run", "jobId": 32, "contract": socket.SocketContract, "sealed": sealed(t, 32, map[string]any{})})
 	c.next(t, "item")
 	send(t, conn, socket.Message{"t": "ack", "jobId": 32, "seq": 1})
 	time.Sleep(50 * time.Millisecond)
 	close(release)
-	for func() bool { r.mu.Lock(); defer r.mu.Unlock(); return r.jobs[32] != nil }() {
-		time.Sleep(5 * time.Millisecond)
-	}
+	waitGone(r, 32)
+}
+
+// slowRemove holds the container's removal until released: the job runs still when its end is
+// acked.
+type slowRemove struct {
+	*fakeEngine
+	release chan struct{}
+}
+
+func (s *slowRemove) Remove(ctx context.Context, id string) error {
+	<-s.release
+	return s.fakeEngine.Remove(ctx, id)
 }
 
 // bundle makes a tar.gz of one file.
@@ -563,21 +771,20 @@ func bundle(name, body string) string {
 }
 
 // TestRunJobFiles checks a job whose files the controller sends: fetched by their hash, unpacked
-// into its folder, its playbook's folder and inventories those ; its folder released once it ran.
+// into its folder, streamed into its container as its playbook's folder and inventories ; its
+// folder released once it ran.
 func TestRunJobFiles(t *testing.T) {
 	env(t)
 	t.Setenv("RTE_CACHE_PATH", filepath.Join(t.TempDir(), "files"))
-	wasRun := runPlaybook
-	defer func() { runPlaybook = wasRun }()
 	got := make(chan string, 3)
-	runPlaybook = func(j ansible.Job, sec ansible.Secrets, io ansible.IO) {
-		dir, _ := j.PlaybookDir("")
-		pb, _ := os.ReadFile(filepath.Join(dir, "site.yml"))
-		inv, _ := os.ReadFile(filepath.Join(j.InventoryRoots[0].Dir, "hosts"))
-		got <- string(pb) + "|" + string(inv) + "|" + j.InventoryRoots[0].Repository
-		io.End(1, "stdout", "success", "ok", map[string]any{})
-	}
+	eng := newEngine(func(c *container, w *jobstream.Writer) {
+		pb, _ := os.ReadFile(filepath.Join(c.folder, c.header.Playbook, "site.yml"))
+		inv, _ := os.ReadFile(filepath.Join(c.folder, c.header.Inventories[0].Folder, "hosts"))
+		got <- string(pb) + "|" + string(inv) + "|" + c.header.Inventories[0].Repository
+		w.Write(map[string]any{"kind": "end", "status": "success"})
+	})
 	r, c, conn, _ := connected(t)
+	r.SetEngine(eng)
 	cache, err := files.New(os.Getenv("RTE_CACHE_PATH"), r.CacheBytes(), "rte-test")
 	if err != nil {
 		t.Fatal(err)
@@ -597,7 +804,7 @@ func TestRunJobFiles(t *testing.T) {
 		send(t, conn, socket.Message{"t": "file", "hash": h, "data": data, "last": true})
 	}
 	if v := <-got; v != "- hosts: all|web1|inv" {
-		t.Errorf("run saw %q", v)
+		t.Errorf("the container saw %q", v)
 	}
 	c.next(t, "item")
 	jobs, _ := os.ReadDir(filepath.Join(os.Getenv("RTE_CACHE_PATH"), "jobs", "rte-test"))
@@ -614,6 +821,19 @@ func TestRunJobFiles(t *testing.T) {
 	if cache.UsedBytes() != 0 {
 		t.Errorf("a cache of no size keeps nothing: %d", cache.UsedBytes())
 	}
+	send(t, conn, socket.Message{"t": "run", "jobId": 46, "contract": socket.SocketContract, "sealed": sealed(t, 46, map[string]any{}),
+		"paths": map[string]any{"playbookRepo": "r", "playbookRoot": true}, "files": map[string]any{"inventories": []any{map[string]any{"hash": invHash}}}})
+	c.next(t, "fetch")
+	send(t, conn, socket.Message{"t": "file", "hash": invHash, "data": bundle("hosts", "web1"), "last": true})
+	for {
+		m := c.next(t, "item")
+		if m["jobId"] == 46.0 {
+			if msg := m["item"].(map[string]any)["message"].(string); !strings.Contains(msg, "playbookRepository 'r' is not a repository used for playbooks") {
+				t.Errorf("a repository's root without its playbooks: %s", msg)
+			}
+			break
+		}
+	}
 }
 
 // TestRunJobFilesFail checks the jobs whose files cannot be had: no cache, a folder that cannot be
@@ -622,6 +842,7 @@ func TestRunJobFiles(t *testing.T) {
 func TestRunJobFilesFail(t *testing.T) {
 	env(t)
 	r, c, conn, _ := connected(t)
+	r.SetEngine(newEngine(func(c *container, w *jobstream.Writer) {}))
 	send(t, conn, socket.Message{"t": "welcome"})
 	run := func(id int64, files map[string]any) socket.Message {
 		send(t, conn, socket.Message{"t": "run", "jobId": id, "contract": socket.SocketContract, "sealed": sealed(t, id, map[string]any{}), "job": map[string]any{"lastOrder": 2}, "files": files})
@@ -676,23 +897,18 @@ func TestRunJobFilesFail(t *testing.T) {
 	}
 }
 
-// TestCancel checks the cancels: a job running signalled, its process group ; one ended left ; one
-// not handed over remembered, the oldest forgotten past a thousand ; a bad one ignored.
+// TestCancel checks the cancels: a job running marked, one ended left ; one not handed over
+// remembered, the oldest forgotten past a thousand ; a bad one ignored.
 func TestCancel(t *testing.T) {
 	env(t)
 	r := New()
-	var signalled []int
-	wasKill := kill
-	defer func() { kill = wasKill }()
-	kill = func(pid int, _ syscall.Signal) error { signalled = append(signalled, pid); return syscall.ESRCH }
-	r.jobs[1] = &job{spool: socket.OpenSpool(os.Getenv("RTE_SPOOL_PATH"), 1), running: true, pid: 77}
 	r.jobs[2] = &job{spool: socket.OpenSpool(os.Getenv("RTE_SPOOL_PATH"), 2), running: true}
 	r.jobs[3] = &job{spool: socket.OpenSpool(os.Getenv("RTE_SPOOL_PATH"), 3)}
-	for _, id := range []float64{1, 2, 3, 0} {
+	for _, id := range []float64{2, 3, 0} {
 		r.onCancel(socket.Message{"jobId": id})
 	}
-	if len(signalled) != 1 || signalled[0] != -77 || !r.jobs[1].abort || !r.jobs[2].abort || r.jobs[3].abort {
-		t.Errorf("signalled %v", signalled)
+	if !r.jobs[2].abort || r.jobs[3].abort {
+		t.Error("marked")
 	}
 	for i := 0; i < earlyCancelMax+1; i++ {
 		r.onCancel(socket.Message{"jobId": float64(100 + i)})
@@ -702,11 +918,15 @@ func TestCancel(t *testing.T) {
 	}
 	r.cancels[5000] = time.Now().Add(-time.Second)
 	r.mu.Lock()
-	r.start(&socket.Session{}, 5000, socket.Message{}, ansible.Secrets{})
+	r.start(&socket.Session{}, 5000, socket.Message{}, nil)
 	stale := r.jobs[5000].abort
 	r.mu.Unlock()
 	if stale {
 		t.Error("a cancel past its minute does not hold")
+	}
+	// its run ends at once (no engine): its end in its spool before the test's folders go
+	for func() bool { r.mu.Lock(); defer r.mu.Unlock(); return r.jobs[5000].running }() {
+		time.Sleep(time.Millisecond)
 	}
 }
 
