@@ -19,6 +19,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ansibleforms/runner/internal/agent"
 	"github.com/ansibleforms/runner/internal/ansible"
 	"github.com/ansibleforms/runner/internal/files"
 	"github.com/ansibleforms/runner/internal/logger"
@@ -40,6 +41,7 @@ func usage() {
 Commands:
   run      meet the controller and run the jobs it hands over (default)
   health   exit 0 when its probes answer: the image's HEALTHCHECK
+  job      run the job its stdin carries, inside the job's container (the Runner starts it)
   version  print its version
 
 Its settings are environment variables: RTE_MODE, RTE_TOKEN, RTE_JOIN_TOKEN, RTE_NAME, RTE_URL,
@@ -89,6 +91,8 @@ func command(args []string) int {
 		return run()
 	case "health":
 		return health()
+	case "job":
+		return agent.Main()
 	case "version":
 		fmt.Println(version.App)
 		return 0

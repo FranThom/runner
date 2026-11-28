@@ -79,6 +79,18 @@ func TestVersion(t *testing.T) {
 	}
 }
 
+// TestJob checks job runs the job its stdin carries: an empty stdin is no job.
+func TestJob(t *testing.T) {
+	r, w, _ := os.Pipe()
+	w.Close()
+	stdin := os.Stdin
+	os.Stdin = r
+	defer func() { os.Stdin = stdin }()
+	if code, out, _ := output(t, "job"); code != 1 || !strings.Contains(out, "header cannot be read") {
+		t.Errorf("exit %d, printed %q", code, out)
+	}
+}
+
 // TestUsage checks --help and a command or flag it does not know.
 func TestUsage(t *testing.T) {
 	if code, _, errs := output(t, "--help"); code != 0 || !strings.Contains(errs, "health") {
