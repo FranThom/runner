@@ -14,6 +14,7 @@ import (
 
 	"github.com/ansibleforms/runner/internal/ansible"
 	"github.com/ansibleforms/runner/internal/jobstream"
+	"github.com/ansibleforms/runner/internal/logger"
 	"github.com/ansibleforms/runner/internal/output"
 )
 
@@ -210,5 +211,41 @@ func TestMainReadsStdin(t *testing.T) {
 	_, _ = b.ReadFrom(outR)
 	if code != 1 || !strings.Contains(b.String(), "header cannot be read") {
 		t.Errorf("exit %d, %q", code, b.String())
+	}
+}
+
+// TestMainLogs checks the job command's log stays off its stdout: on its stderr, or nowhere
+// with AF_JOB_LOGS=off.
+func TestMainLogs(t *testing.T) {
+	t.Setenv("LOG_LEVEL", "info")
+	was := runPlaybook
+	defer func() { runPlaybook = was }()
+	runPlaybook = func(j ansible.Job, sec ansible.Secrets, io ansible.IO) {
+		logger.Info("a log line of the job")
+		io.End(1, "stdout", "success", "", map[string]any{})
+	}
+	run := func() (string, string) {
+		in := stream(t, jobstream.Header{Playbook: "p"}, nil)
+		r, w, _ := os.Pipe()
+		go func() { _, _ = w.Write(in.Bytes()); w.Close() }()
+		outR, outW, _ := os.Pipe()
+		errR, errW, _ := os.Pipe()
+		stdin, stdout, stderr := os.Stdin, os.Stdout, os.Stderr
+		os.Stdin, os.Stdout, os.Stderr = r, outW, errW
+		Main()
+		os.Stdin, os.Stdout, os.Stderr = stdin, stdout, stderr
+		outW.Close()
+		errW.Close()
+		var o, e bytes.Buffer
+		_, _ = o.ReadFrom(outR)
+		_, _ = e.ReadFrom(errR)
+		return o.String(), e.String()
+	}
+	if out, errs := run(); strings.Contains(out, "a log line") || !strings.Contains(errs, "a log line") || !strings.Contains(out, `"end"`) {
+		t.Errorf("out %q errs %q", out, errs)
+	}
+	t.Setenv("AF_JOB_LOGS", "off")
+	if out, errs := run(); strings.Contains(out, "a log line") || errs != "" {
+		t.Errorf("off: out %q errs %q", out, errs)
 	}
 }

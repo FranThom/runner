@@ -1,10 +1,12 @@
 // Package logger writes the Runner's log: one line per message, its time and level first.
 // LOG_LEVEL (debug, info, notice, warning, error ; notice by default) says from which level on.
-// Errors and worse go to stderr, the rest to stdout.
+// Errors and worse go to stderr, the rest to stdout ; Redirect sends them all elsewhere (a job's
+// container keeps its stdout for its job's lines).
 package logger
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"strings"
 	"sync"
@@ -18,6 +20,20 @@ var levels = []string{"debug", "info", "notice", "warning", "error", "crit"}
 
 // mu keeps two lines from being written into each other.
 var mu sync.Mutex
+
+// redirected is where every line goes once Redirect was called ; nil for stdout and stderr.
+var redirected io.Writer
+
+// Redirect sends every line to one writer.
+//
+// Args:
+//
+//	w: where they go ; nil for stdout and stderr again.
+func Redirect(w io.Writer) {
+	mu.Lock()
+	defer mu.Unlock()
+	redirected = w
+}
 
 // rank tells a level's place among the levels.
 //
@@ -68,6 +84,10 @@ func write(level, format string, args ...any) {
 	line := fmt.Sprintf("%s %s: %s\n", time.Now().UTC().Format("2006-01-02T15:04:05.000Z"), level, fmt.Sprintf(format, args...))
 	mu.Lock()
 	defer mu.Unlock()
+	if redirected != nil {
+		fmt.Fprint(redirected, line)
+		return
+	}
 	if r >= rank("error") {
 		fmt.Fprint(os.Stderr, line)
 		return

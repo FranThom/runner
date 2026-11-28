@@ -69,3 +69,20 @@ func TestLines(t *testing.T) {
 		t.Errorf("stdout %q, stderr %q", out, errs)
 	}
 }
+
+// TestRedirect checks every line goes to the writer it is redirected to, and back to stdout and
+// stderr after.
+func TestRedirect(t *testing.T) {
+	t.Setenv("LOG_LEVEL", "info")
+	var b strings.Builder
+	out, errs := capture(t, func() {
+		Redirect(&b)
+		Info("one")
+		Error("two")
+		Redirect(nil)
+		Info("three")
+	})
+	if !strings.Contains(b.String(), "info: one") || !strings.Contains(b.String(), "error: two") || strings.Contains(out, "one") || errs != "" || !strings.Contains(out, "three") {
+		t.Errorf("redirected %q, out %q, errs %q", b.String(), out, errs)
+	}
+}

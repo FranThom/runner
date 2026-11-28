@@ -17,6 +17,7 @@ import (
 
 	"github.com/ansibleforms/runner/internal/ansible"
 	"github.com/ansibleforms/runner/internal/jobstream"
+	"github.com/ansibleforms/runner/internal/logger"
 	"github.com/ansibleforms/runner/internal/mask"
 	"github.com/ansibleforms/runner/internal/output"
 	"github.com/ansibleforms/runner/internal/plugins"
@@ -183,11 +184,19 @@ func Run(stdin io.Reader, stdout io.Writer, signals <-chan os.Signal) int {
 }
 
 // Main is the job command: Run on the process's stdin and stdout, SIGTERM and SIGINT aborting.
+// Its log goes to stderr, its stdout kept for the job's lines ; nowhere with AF_JOB_LOGS=off (an
+// engine whose logs mix stdout and stderr: Kubernetes).
 //
 // Returns:
 //
 //	Run's exit code.
 func Main() int {
+	if os.Getenv("AF_JOB_LOGS") == "off" {
+		logger.Redirect(io.Discard)
+	} else {
+		logger.Redirect(os.Stderr)
+	}
+	defer logger.Redirect(nil)
 	signals := make(chan os.Signal, 1)
 	signal.Notify(signals, syscall.SIGTERM, syscall.SIGINT)
 	defer signal.Stop(signals)
