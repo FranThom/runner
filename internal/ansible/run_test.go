@@ -13,6 +13,7 @@ import (
 	"github.com/ansibleforms/runner/internal/events"
 	"github.com/ansibleforms/runner/internal/mask"
 	"github.com/ansibleforms/runner/internal/output"
+	"github.com/ansibleforms/runner/internal/sshkey"
 )
 
 // ─── a fake IO ────────────────────────────────────────────────────────────────
@@ -100,6 +101,7 @@ term) kill -TERM $$ ; sleep 1 ;;
 kill) kill -KILL $$ ;;
 behind) (sleep 3; echo late) & echo "left one behind" ;;
 badstatus) mkdir -p .joblogs; echo "a: [x" > ".joblogs/job_status_$JOB.yml" ;;
+agent) echo "agent: $SSH_AUTH_SOCK" ;;
 esac
 `
 
@@ -127,6 +129,17 @@ func setup(t *testing.T, scenario string) string {
 	t.Setenv("ANSIBLE_CALLBACK_PLUGINS", "")
 	t.Setenv("ANSIBLE_CONFIG", "")
 	tmp := t.TempDir()
+	wasKey := prepareKey
+	prepareKey = func(id int64, key, passphrase string) (*sshkey.Key, error) {
+		if passphrase == "wrong" {
+			return nil, errors.New("is the passphrase right?")
+		}
+		if passphrase != "" {
+			return &sshkey.Key{Extravars: map[string]any{}, Env: map[string]string{"SSH_AUTH_SOCK": "/agent.sock"}, Cleanup: func() {}}, nil
+		}
+		return wasKey(id, key, passphrase)
+	}
+	t.Cleanup(func() { prepareKey = wasKey })
 	wasCmd, wasPlugins, wasPoll, wasDrain, wasTemp, wasEvery := Command, PluginsDir, Poll, drainWait, tempDir, events.Every
 	Command, PluginsDir, Poll, drainWait, tempDir, events.Every = bin, "/plugins", 20*time.Millisecond, 300*time.Millisecond, func() string { return tmp }, 10*time.Millisecond
 	t.Cleanup(func() {
@@ -277,6 +290,17 @@ func TestRunKeyAndKeep(t *testing.T) {
 	}
 }
 
+// TestRunAgentKey checks a key with a passphrase: its agent's socket in the playbook's
+// environment, no key file in its extra vars.
+func TestRunAgentKey(t *testing.T) {
+	dir := setup(t, "agent")
+	io := &fakeIO{}
+	Run(job(dir, map[string]any{"__playbook__": "p", "__ansibleCredentials__": true}), Secrets{Ansible: &Credential{User: "u", PrivateKey: "k", Passphrase: "secret-pp"}}, io)
+	if out := io.text(); !strings.Contains(out, "agent: /agent.sock") {
+		t.Errorf("output %q", out)
+	}
+}
+
 // TestRunRefused checks the ends before a playbook starts, each with its error.
 func TestRunRefused(t *testing.T) {
 	cases := []struct {
@@ -289,7 +313,7 @@ func TestRunRefused(t *testing.T) {
 		{"no ansible login", map[string]any{"__ansibleCredentials__": "c"}, Secrets{}, nil, "[ERROR]: Failed to get ansible credentials"},
 		{"an ansible login in error", map[string]any{"__ansibleCredentials__": "c"}, Secrets{Ansible: &Credential{Error: "gone"}}, nil, "[ERROR]: Failed to get ansible credentials"},
 		{"no vault", map[string]any{"__vaultCredentials__": "v"}, Secrets{Vault: &Vault{Error: "x"}}, nil, "[ERROR]: Failed to get vault credentials"},
-		{"a key with a passphrase", map[string]any{"__ansibleCredentials__": "c"}, Secrets{Ansible: &Credential{PrivateKey: "k", Passphrase: "p"}}, nil, "a key with a passphrase"},
+		{"a key that cannot be used", map[string]any{"__ansibleCredentials__": "c"}, Secrets{Ansible: &Credential{PrivateKey: "k", Passphrase: "wrong"}}, nil, "[ERROR]: The private key of the ansible credentials cannot be used: "},
 		{"no playbook folder", map[string]any{}, Secrets{}, func(string) (string, error) { return "", errors.New("no such repository") }, "[ERROR]: no such repository"},
 		{"no host to re-run", map[string]any{"__limitHosts__": []any{"db*"}}, Secrets{}, nil, "[ERROR]: none of the failed hosts can be re-run"},
 		{"a folder that is not there", map[string]any{}, Secrets{}, func(string) (string, error) { return "/nowhere", nil }, "[ERROR]: Playbook failed: the playbook folder /nowhere does not exist on runner"},
@@ -339,29 +363,21 @@ func TestRunInventories(t *testing.T) {
 // TestRunPrivateFolders checks each private folder that cannot be made ends the job ; and files
 // that cannot be written in the playbook's folder.
 func TestRunPrivateFolders(t *testing.T) {
-	// the folders, in the order they are made : the ssh connections', the key's (with a key
-	// only), the events', the artifacts'
-	for _, c := range []struct {
-		fail int
-		key  bool
-	}{{1, false}, {2, true}, {2, false}, {3, false}} {
+	// the folders, in the order they are made : the ssh connections', the events', the artifacts'
+	for fail := 1; fail <= 3; fail++ {
 		dir := setup(t, "success")
 		tmp, n := t.TempDir(), 0
 		tempDir = func() string {
 			n++
-			if n == c.fail {
+			if n == fail {
 				return filepath.Join(tmp, "missing")
 			}
 			return tmp
 		}
-		ev := map[string]any{"__playbook__": "p"}
-		if c.key {
-			ev["__ansibleCredentials__"] = true
-		}
 		io := &fakeIO{}
-		Run(job(dir, ev), Secrets{Ansible: &Credential{User: "u", PrivateKey: "k"}}, io)
+		Run(job(dir, map[string]any{"__playbook__": "p"}), Secrets{}, io)
 		if io.end.status != "failed" || io.started != 0 {
-			t.Errorf("folder %d (key %v): %+v", c.fail, c.key, io.end)
+			t.Errorf("folder %d: %+v", fail, io.end)
 		}
 	}
 	dir := setup(t, "success")

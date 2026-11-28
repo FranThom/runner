@@ -123,6 +123,16 @@ func TestPlaybookEnv(t *testing.T) {
 	}
 }
 
+// TestPlaybookEnviron checks the Runner's own environment, filtered for ssh-agent and ssh-add.
+func TestPlaybookEnviron(t *testing.T) {
+	t.Setenv("RTE_TOKEN", "x")
+	t.Setenv("SOME_VAR", "y")
+	env := playbookEnviron()
+	if _, ok := env["RTE_TOKEN"]; ok || env["SOME_VAR"] != "y" {
+		t.Errorf("env %v", env)
+	}
+}
+
 // TestCallbackEnv checks the plugins' folder first in the callback plugins path: before the ones
 // the environment names, or ansible.cfg's, or ansible's own ; the files and the mask's keys.
 func TestCallbackEnv(t *testing.T) {

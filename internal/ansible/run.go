@@ -9,7 +9,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"sync"
 	"syscall"
@@ -20,6 +19,7 @@ import (
 	"github.com/ansibleforms/runner/internal/mask"
 	"github.com/ansibleforms/runner/internal/output"
 	"github.com/ansibleforms/runner/internal/settings"
+	"github.com/ansibleforms/runner/internal/sshkey"
 )
 
 // ─── what the tests replace ───────────────────────────────────────────────────
@@ -38,7 +38,21 @@ var (
 	tempDir = os.TempDir
 	// killGroup signals a process group.
 	killGroup = syscall.Kill
+	// prepareKey makes the job's private key usable.
+	prepareKey = sshkey.Prepare
 )
+
+func init() {
+	// ssh-agent and ssh-add get the playbook's environment, never the Runner's own variables
+	sshkey.SetEnviron(playbookEnviron)
+}
+
+// playbookEnviron is the playbook's environment, of the Runner's own.
+//
+// Returns:
+//
+//	The variables, by name.
+func playbookEnviron() map[string]string { return PlaybookEnv(os.Environ()) }
 
 // ─── a job ────────────────────────────────────────────────────────────────────
 
@@ -148,9 +162,6 @@ func writePrivate(file string, data []byte) error {
 	return os.Chmod(file, 0o600)
 }
 
-// keyLineBreaks are a private key's line breaks, as written or pasted.
-var keyLineBreaks = regexp.MustCompile(`\r\n?`)
-
 // Run runs a job's playbook, and ends the job.
 //
 // Args:
@@ -231,20 +242,19 @@ func Run(job Job, sec Secrets, io IO) {
 		return
 	}
 	defer os.RemoveAll(controlPath)
+	keyEnv := map[string]string{}
 	if key != nil {
-		if key.Passphrase != "" {
-			end(io, counter+1, "[ERROR]: The private key of the ansible credentials cannot be used: a key with a passphrase is not in this Runner yet")
-			return
-		}
-		keyDir, err := privateDir("af_sshkey", job.ID)
+		k, err := prepareKey(job.ID, key.PrivateKey, key.Passphrase)
 		if err != nil {
+			logger.Error("[Job %d] The private key cannot be used: %v", job.ID, err)
 			end(io, counter+1, "[ERROR]: The private key of the ansible credentials cannot be used: "+err.Error())
 			return
 		}
-		defer os.RemoveAll(keyDir)
-		keyFile := filepath.Join(keyDir, "id_key")
-		_ = writePrivate(keyFile, []byte(strings.TrimSpace(keyLineBreaks.ReplaceAllString(key.PrivateKey, "\n"))+"\n"))
-		hidden["ansible_ssh_private_key_file"] = keyFile
+		defer k.Cleanup()
+		for name, v := range k.Extravars {
+			hidden[name] = v
+		}
+		keyEnv = k.Env
 	}
 
 	// step 4 : the playbook's folder and file, a re-run's limit
@@ -279,8 +289,24 @@ func Run(job Job, sec Secrets, io IO) {
 		extravars: extravarsJSON,
 		hidden:    hiddenJSON,
 		limit:     limitContent(rerun),
-		env:       map[string]string{"ANSIBLE_SSH_CONTROL_PATH_DIR": controlPath},
+		env:       withControlPath(keyEnv, controlPath),
 	}, counter)
+}
+
+// withControlPath is the playbook's environment's additions: the key's (its agent's socket), and
+// the ssh connections' folder.
+//
+// Args:
+//
+//	keyEnv: the key's additions.
+//	controlPath: the ssh connections' folder.
+//
+// Returns:
+//
+//	The additions.
+func withControlPath(keyEnv map[string]string, controlPath string) map[string]string {
+	keyEnv["ANSIBLE_SSH_CONTROL_PATH_DIR"] = controlPath
+	return keyEnv
 }
 
 // credentialError says why a job's ansible login cannot be used.
