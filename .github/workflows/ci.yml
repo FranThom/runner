@@ -75,12 +75,47 @@ jobs:
           printed="$(/tmp/ansibleforms-rte-runner_linux_amd64 version)"
           [ "$printed" = "$version" ] || { echo "::error::The binary says '$printed', not $version."; exit 1; }
 
+  # A real playbook in a real job's container, on Docker and on Podman: the Runner's static
+  # binary copied into the RTE image, the job streamed in, its lines read back as the container's
+  # logs ; one job ends successfully, one stopped ends as aborted (the integration tag).
+  playbook:
+    name: Playbook (${{ matrix.engine }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        engine: [docker, podman]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: Engine socket
+        run: |
+          set -euo pipefail
+          if [ "${{ matrix.engine }}" = podman ]; then
+            systemctl --user start podman.socket
+            echo "RTE_ENGINE_SOCKET=$XDG_RUNTIME_DIR/podman/podman.sock" >> "$GITHUB_ENV"
+          else
+            echo "RTE_ENGINE_SOCKET=/var/run/docker.sock" >> "$GITHUB_ENV"
+          fi
+
+      - name: Run a playbook
+        env:
+          RTE_IMAGE: ghcr.io/ansibleforms/ansibleforms-rte-core:7
+          AF_RUNNER_BINARY: /tmp/ansibleforms-rte-runner
+        run: |
+          set -euo pipefail
+          CGO_ENABLED=0 go build -trimpath -o "$AF_RUNNER_BINARY" .
+          go test -tags integration -count=1 -v -run TestRealPlaybook ./internal/engine/docker
+
   # The one check the ruleset requires, so a job added later is covered without
   # changing the ruleset. This passes only when every job did.
   passed:
     name: CI passed
     if: always()
-    needs: [test]
+    needs: [test, playbook]
     runs-on: ubuntu-latest
     steps:
       - name: Every job passed
