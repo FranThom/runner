@@ -53,8 +53,7 @@ Its jobs run on one engine (`RTE_ENGINE`), in the image `RTE_IMAGE` names (`ansi
 | `podman` | The Podman socket mounted (`RTE_ENGINE_SOCKET` or `CONTAINER_HOST` when it is elsewhere) |
 | `kubernetes` | A pod whose service account has the Role below: the default when it runs in a pod |
 
-A Runner works with every controller that speaks the same contract, whatever their releases.
-[.env.example](.env.example) lists every setting, with its default.
+Any controller of the same socket contract works, whatever its release; [.env.example](.env.example) lists every setting and its default.
 
 ## Kubernetes
 
@@ -68,6 +67,8 @@ The Runner's service account needs this Role, which [deploy/kubernetes-rbac.yaml
 | `pods` | create, get, list, patch, delete | Make a job's pod, follow it, stop it (its deadline lowered), remove it |
 | `pods/log` | get | Read the job's lines |
 | `pods/attach` | create, get | Write the job on the pod's stdin |
+
+[deploy/kubernetes-rbac.yaml](deploy/kubernetes-rbac.yaml) makes the service account `af-runner`, that Role and its binding:
 
 ```bash
 kubectl apply -n <namespace> -f deploy/kubernetes-rbac.yaml
