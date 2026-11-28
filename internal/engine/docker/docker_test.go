@@ -446,8 +446,9 @@ func TestResolve(t *testing.T) {
 	e := engineOn(t, h)
 	ctx := context.Background()
 	binds := []string{"/app/dist/persistent/python:/py:ro", "/app/dist/persistent/ssh:/home/node/.ssh:ro", "/etc/x:/y:rw", "/app/dist/persistentX:/z:ro"}
-	was := hostname
-	defer func() { hostname = was }()
+	was, wasInfo := hostname, mountinfo
+	defer func() { hostname, mountinfo = was, wasInfo }()
+	mountinfo = filepath.Join(t.TempDir(), "mountinfo")
 	hostname = func() (string, error) { return "", errors.New("no name") }
 	if got := e.resolve(ctx, binds); strings.Join(got, ",") != strings.Join(binds, ",") {
 		t.Errorf("no host name: %v", got)
@@ -468,5 +469,16 @@ func TestResolve(t *testing.T) {
 	want := "/srv/af/data/python:/py:ro,/srv/af/ssh:/home/node/.ssh:ro,/etc/x:/y:rw,/app/dist/persistentX:/z:ro"
 	if got := e.resolve(ctx, binds); strings.Join(got, ",") != want {
 		t.Errorf("in a container: %v", got)
+	}
+	// the host's own name (network_mode: host): the id in its mounts finds it
+	id := strings.Repeat("ab", 32)
+	h.mu.Lock()
+	h.boxes[id] = h.boxes["self"]
+	delete(h.boxes, "self")
+	h.mu.Unlock()
+	hostname = func() (string, error) { return "the-host", nil }
+	_ = os.WriteFile(mountinfo, []byte("1 2 8:48 /var/lib/docker/containers/"+id+"/hostname /etc/hostname rw - ext4 /dev/sdd rw\n"), 0o644)
+	if got := e.resolve(ctx, binds); strings.Join(got, ",") != want {
+		t.Errorf("by its mounts: %v", got)
 	}
 }

@@ -20,6 +20,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -421,9 +422,38 @@ func (d *demux) Close() error { return d.body.Close() }
 // hostname is the Runner's own host name: in a container, its id by default.
 var hostname = os.Hostname
 
+// mountinfo is where the Runner reads its own mounts: in a container, the engine's files of it
+// (hostname, resolv.conf) are bind mounted from a folder named after its id, whatever its
+// host name (network_mode: host gives it the host's).
+var mountinfo = "/proc/self/mountinfo"
+
+// containerIDRe finds a container's id in a path of the engine's: Docker's
+// /var/lib/docker/containers/<id>/ and Podman's overlay-containers/<id>/.
+var containerIDRe = regexp.MustCompile(`/(?:containers|overlay-containers)/([0-9a-f]{64})/`)
+
+// selves are the names the Runner may have as a container: its host name, then the id in its
+// own mounts.
+//
+// Returns:
+//
+//	The names, the likeliest first.
+func selves() []string {
+	var names []string
+	if name, err := hostname(); err == nil && name != "" {
+		names = append(names, name)
+	}
+	if data, err := os.ReadFile(mountinfo); err == nil {
+		if m := containerIDRe.FindSubmatch(data); m != nil {
+			names = append(names, string(m[1]))
+		}
+	}
+	return names
+}
+
 // resolve translates the sources of binds from the Runner's own paths to the engine host's: when
-// the Runner runs in a container of this engine (it finds itself by its host name), a source
-// under one of its mounts becomes that mount's source on the host. Else they stay as they are.
+// the Runner runs in a container of this engine (it finds itself by its host name, else by the
+// id in its own mounts), a source under one of its mounts becomes that mount's source on the
+// host. Else they stay as they are.
 //
 // Args:
 //
@@ -434,8 +464,7 @@ var hostname = os.Hostname
 //
 //	The binds, their sources on the engine's host.
 func (e *Engine) resolve(ctx context.Context, binds []string) []string {
-	name, err := hostname()
-	if len(binds) == 0 || err != nil {
+	if len(binds) == 0 {
 		return binds
 	}
 	var self struct {
@@ -444,7 +473,14 @@ func (e *Engine) resolve(ctx context.Context, binds []string) []string {
 			Destination string
 		}
 	}
-	if e.callJSON(ctx, http.MethodGet, "/containers/"+url.PathEscape(name)+"/json", nil, &self) != nil {
+	found := false
+	for _, name := range selves() {
+		if e.callJSON(ctx, http.MethodGet, "/containers/"+url.PathEscape(name)+"/json", nil, &self) == nil {
+			found = true
+			break
+		}
+	}
+	if !found {
 		return binds
 	}
 	out := make([]string, 0, len(binds))
