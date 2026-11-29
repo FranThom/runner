@@ -7,12 +7,10 @@
 The Runner that runs the playbooks and workflows of an [AnsibleForms](https://github.com/ansibleforms/ansibleforms) controller, written in Go.
 It joins the controller and runs each job it is handed in a container of its own, on Docker, Podman or Kubernetes.
 
+The [AnsibleForms Installer](https://github.com/ansibleforms/installer) sets it up: run it on a Linux server and choose the Runner role.
+
 ```bash
-docker run -d --name af-runner \
-  -e CONTROLLER_URL=https://forms.example.com -e RTE_TOKEN=<at least 16 characters> \
-  -e RTE_JOIN_TOKEN=<a join token, made with the controller's API> \
-  -v /var/run/docker.sock:/var/run/docker.sock --group-add <the socket's group id> \
-  -v af-runner:/app/dist/persistent ghcr.io/ansibleforms/ansibleforms-rte-runner
+curl -fsSL https://ansibleforms.com/install | sh
 ```
 
 ## Features
@@ -54,6 +52,18 @@ Its jobs run on one engine (`RTE_ENGINE`), in the image `RTE_IMAGE` names (`ansi
 | `kubernetes` | A pod whose service account has the Role below: the default when it runs in a pod |
 
 Any controller of the same socket contract works, whatever its release; [.env.example](.env.example) lists every setting and its default.
+
+## Running it by hand
+
+Without the installer, run its image with the engine's socket, a token of its own and a join token:
+
+```bash
+docker run -d --name af-runner \
+  -e CONTROLLER_URL=https://forms.example.com -e RTE_TOKEN=<at least 16 characters> \
+  -e RTE_JOIN_TOKEN=<a join token, made with the controller's API> \
+  -v /var/run/docker.sock:/var/run/docker.sock --group-add <the socket's group id> \
+  -v af-runner:/app/dist/persistent ghcr.io/ansibleforms/ansibleforms-rte-runner
+```
 
 ## Host folders in the jobs
 
