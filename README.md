@@ -30,7 +30,8 @@ The controller decides what runs and where; the Runner runs it, each job apart, 
 ## How it works
 
 The controller hands each job to a Runner, its files and credentials sealed for it, and the Runner runs it in a container of its own.
-It writes the job on the container's stdin and reads its output from the container's logs: nothing is shared on the network or a disk.
+It writes the job on the container's stdin and reads its output from the container's logs: nothing is shared on the network or a disk,
+and aborting a job just stops its container.
 
 A Runner joins its controller in one of two modes (`RTE_MODE`):
 
@@ -38,8 +39,6 @@ A Runner joins its controller in one of two modes (`RTE_MODE`):
 |---|---|
 | `outbound` (default) | It dials the controller: no port to open on the Runner's side |
 | `inbound` | The controller dials it, for a Runner the controller can reach |
-
-Jobs run on Docker, Podman or Kubernetes (a pod per job), in the image `RTE_IMAGE` names; [.env.example](.env.example) lists every setting.
 
 ## Documentation
 
