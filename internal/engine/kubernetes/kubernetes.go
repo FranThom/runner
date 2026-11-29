@@ -4,8 +4,12 @@
 // through the API once it runs. A stop lowers the pod's activeDeadlineSeconds, so the kubelet
 // sends a SIGTERM and keeps the pod and its logs until the Runner removes it.
 //
+// With RTE_JOB_MOUNTS, each job's pod also mounts the volumes of the Runner's own pod those paths
+// are on (a persistentVolumeClaim, a secret or a configMap), at the paths the job sees them: a
+// claim only ReadWriteOnce pins the job's pod to the Runner's node, where it is attached.
+//
 // The Runner's service account needs a Role on pods (create, get, list, patch, delete), pods/log
-// (get) and pods/attach (create, get): deploy/kubernetes-rbac.yaml.
+// (get), pods/attach (create, get) and persistentvolumeclaims (get): deploy/kubernetes-rbac.yaml.
 package kubernetes
 
 import (
@@ -27,6 +31,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/coder/websocket"
@@ -71,6 +76,20 @@ type Config struct {
 	PullSecrets []string
 	// Env is the environment each pod's job gets.
 	Env []string
+	// Self is the Runner's own pod, whose volumes Mounts are on.
+	Self string
+	// Mounts are the paths of the Runner's pod each job's pod gets (RTE_JOB_MOUNTS).
+	Mounts []Mount
+}
+
+// Mount is a path of the Runner's pod each job's pod gets (RTE_JOB_MOUNTS).
+type Mount struct {
+	// Source is the path in the Runner's container: on one of its pod's volumes.
+	Source string
+	// Target is where the job sees it.
+	Target string
+	// Write is true for rw ; read-only by default.
+	Write bool
 }
 
 // InCluster is the Config of a Runner in a pod: the API from KUBERNETES_SERVICE_HOST and
@@ -106,6 +125,9 @@ type Engine struct {
 	// StopSeconds is how long a stopped pod has to end its job before it is killed.
 	StopSeconds int
 	client      *http.Client
+	// mu guards shared, read from the Runner's pod on the first job that finds it (resolve)
+	mu     sync.Mutex
+	shared *shared
 }
 
 // New makes an engine.
@@ -171,7 +193,7 @@ func (e *Engine) headers() (http.Header, error) {
 //
 //	ctx: its context.
 //	method: the HTTP method.
-//	path: the path under the namespace's pods, with its query.
+//	path: the path under the namespace (/pods/<name>), with its query.
 //	body: what goes, as JSON ; nil for nothing.
 //	contentType: its type.
 //
@@ -189,7 +211,7 @@ func (e *Engine) call(ctx context.Context, method, path string, body any, conten
 		raw, _ := json.Marshal(body)
 		in = bytes.NewReader(raw)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, e.cfg.API+"/api/v1/namespaces/"+url.PathEscape(e.cfg.Namespace)+"/pods"+path, in)
+	req, err := http.NewRequestWithContext(ctx, method, e.cfg.API+"/api/v1/namespaces/"+url.PathEscape(e.cfg.Namespace)+path, in)
 	if err != nil {
 		return nil, err
 	}
@@ -246,7 +268,7 @@ func (e *Engine) callJSON(ctx context.Context, method, path string, body any, co
 	return json.NewDecoder(res.Body).Decode(out)
 }
 
-// notFound tells the API said there is no such pod.
+// notFound tells the API said there is no such thing.
 func notFound(err error) bool {
 	var a *apiError
 	return errors.As(err, &a) && a.status == http.StatusNotFound
@@ -278,11 +300,12 @@ func labelValue(v string) string {
 // Args:
 //
 //	spec: its job and image.
+//	sh: the Runner's pod's volumes it mounts (RTE_JOB_MOUNTS), its node and its fsGroup.
 //
 // Returns:
 //
 //	The pod, as the API takes it.
-func (e *Engine) pod(spec engine.Spec) map[string]any {
+func (e *Engine) pod(spec engine.Spec, sh *shared) map[string]any {
 	env := []map[string]string{{"name": "AF_JOB_LOGS", "value": "off"}}
 	for _, kv := range e.cfg.Env {
 		name, value, _ := strings.Cut(kv, "=")
@@ -293,35 +316,245 @@ func (e *Engine) pod(spec engine.Spec) map[string]any {
 		secrets = append(secrets, map[string]string{"name": s})
 	}
 	agent := []map[string]any{{"name": "agent", "mountPath": AgentDir}}
+	volumes := append([]map[string]any{{"name": "agent", "emptyDir": map[string]any{}}}, sh.volumes...)
+	mounts := append([]map[string]any{{"name": "agent", "mountPath": AgentDir, "readOnly": true}}, sh.mounts...)
+	// what the restricted Pod Security Standard asks : the images run as node (1000), a name the
+	// kubelet cannot check against runAsNonRoot, so the uid is given ; the Runner's fsGroup kept,
+	// so its volumes' files read as they read for the Runner
+	security := map[string]any{
+		"runAsNonRoot": true, "runAsUser": JobUID, "runAsGroup": JobUID,
+		"seccompProfile": map[string]any{"type": "RuntimeDefault"},
+	}
+	if sh.fsGroup != nil {
+		security["fsGroup"] = *sh.fsGroup
+	}
+	podSpec := map[string]any{
+		"restartPolicy": "Never", "terminationGracePeriodSeconds": e.StopSeconds,
+		"automountServiceAccountToken": false, "enableServiceLinks": false,
+		"imagePullSecrets": secrets,
+		"volumes":          volumes,
+		"securityContext":  security,
+		"initContainers": []map[string]any{{
+			"name": "agent", "image": e.cfg.RunnerImage, "command": []string{"cp", ImageBinary, AgentPath}, "volumeMounts": agent,
+			"securityContext": containerSecurity,
+		}},
+		"containers": []map[string]any{{
+			"name": "job", "image": spec.Image, "command": []string{AgentPath, "job"}, "env": env,
+			"stdin": true, "stdinOnce": true, "tty": false,
+			"volumeMounts":    mounts,
+			"securityContext": containerSecurity,
+		}},
+	}
+	if sh.node != "" {
+		// a claim only ReadWriteOnce is attached to one node: the Runner's
+		podSpec["affinity"] = map[string]any{"nodeAffinity": map[string]any{"requiredDuringSchedulingIgnoredDuringExecution": map[string]any{
+			"nodeSelectorTerms": []map[string]any{{"matchFields": []map[string]any{{"key": "metadata.name", "operator": "In", "values": []string{sh.node}}}}},
+		}}}
+	}
 	return map[string]any{
 		"apiVersion": "v1", "kind": "Pod",
 		"metadata": map[string]any{
 			"generateName": fmt.Sprintf("af-job-%d-", spec.JobID),
 			"labels":       map[string]string{LabelJob: strconv.FormatInt(spec.JobID, 10), LabelRunner: labelValue(e.cfg.Runner)},
 		},
-		"spec": map[string]any{
-			"restartPolicy": "Never", "terminationGracePeriodSeconds": e.StopSeconds,
-			"automountServiceAccountToken": false, "enableServiceLinks": false,
-			"imagePullSecrets": secrets,
-			"volumes":          []map[string]any{{"name": "agent", "emptyDir": map[string]any{}}},
-			// what the restricted Pod Security Standard asks : the images run as node (1000), a
-			// name the kubelet cannot check against runAsNonRoot, so the uid is given
-			"securityContext": map[string]any{
-				"runAsNonRoot": true, "runAsUser": JobUID, "runAsGroup": JobUID,
-				"seccompProfile": map[string]any{"type": "RuntimeDefault"},
-			},
-			"initContainers": []map[string]any{{
-				"name": "agent", "image": e.cfg.RunnerImage, "command": []string{"cp", ImageBinary, AgentPath}, "volumeMounts": agent,
-				"securityContext": containerSecurity,
-			}},
-			"containers": []map[string]any{{
-				"name": "job", "image": spec.Image, "command": []string{AgentPath, "job"}, "env": env,
-				"stdin": true, "stdinOnce": true, "tty": false,
-				"volumeMounts":    []map[string]any{{"name": "agent", "mountPath": AgentDir, "readOnly": true}},
-				"securityContext": containerSecurity,
-			}},
-		},
+		"spec": podSpec,
 	}
+}
+
+// ─── the Runner's pod's volumes in the jobs (RTE_JOB_MOUNTS) ─────────────────
+
+// shared is what a job's pod gets of the Runner's own pod: the volumes its mounts are on, the
+// job container's mounts of them, the node it is pinned to, and the Runner's fsGroup.
+type shared struct {
+	volumes []map[string]any
+	mounts  []map[string]any
+	node    string
+	fsGroup *int64
+}
+
+// selfPod is what the Runner reads of its own pod: its node, fsGroup, volumes and mounts.
+type selfPod struct {
+	Spec struct {
+		NodeName        string `json:"nodeName"`
+		SecurityContext struct {
+			FSGroup *int64 `json:"fsGroup"`
+		} `json:"securityContext"`
+		Volumes []struct {
+			Name                  string `json:"name"`
+			PersistentVolumeClaim *struct {
+				ClaimName string `json:"claimName"`
+				ReadOnly  bool   `json:"readOnly"`
+			} `json:"persistentVolumeClaim"`
+			Secret    json.RawMessage `json:"secret"`
+			ConfigMap json.RawMessage `json:"configMap"`
+		} `json:"volumes"`
+		Containers []struct {
+			VolumeMounts []volumeMount `json:"volumeMounts"`
+		} `json:"containers"`
+	} `json:"spec"`
+}
+
+// volumeMount is a container's mount of one of its pod's volumes.
+type volumeMount struct {
+	Name        string `json:"name"`
+	MountPath   string `json:"mountPath"`
+	SubPath     string `json:"subPath"`
+	SubPathExpr string `json:"subPathExpr"`
+	ReadOnly    bool   `json:"readOnly"`
+}
+
+// sharedVolumes is what each job's pod gets of the Runner's pod, read once: again on the next job
+// when it could not be read.
+//
+// Args:
+//
+//	ctx: its context.
+//
+// Returns:
+//
+//	What the job's pod gets ; nothing without RTE_JOB_MOUNTS.
+//
+// Errors:
+//
+//	When the Runner's pod or a claim cannot be read, or a mount is on no volume a job's pod
+//	can mount.
+func (e *Engine) sharedVolumes(ctx context.Context) (*shared, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.shared != nil {
+		return e.shared, nil
+	}
+	sh, err := e.resolve(ctx)
+	if err != nil {
+		return nil, err
+	}
+	e.shared = sh
+	return sh, nil
+}
+
+// resolve reads the Runner's own pod and finds the volume each of its mounts is on: the mount of
+// its containers whose path holds it, the longest one, and that mount's volume. A job's pod
+// mounts the same volume (a subPath for a path below the mount's), read-only unless rw. A claim
+// whose access modes are only ReadWriteOnce pins it to the Runner's node ; ReadWriteMany or
+// ReadOnlyMany, secrets and config maps do not.
+//
+// Args:
+//
+//	ctx: its context.
+//
+// Returns:
+//
+//	What the job's pod gets.
+//
+// Errors:
+//
+//	When the Runner's pod or a claim cannot be read, a path is on no volume, on one with a
+//	subPathExpr, on a volume that is no persistentVolumeClaim, secret or configMap, or on a
+//	ReadWriteOncePod claim.
+func (e *Engine) resolve(ctx context.Context) (*shared, error) {
+	sh := &shared{}
+	if len(e.cfg.Mounts) == 0 {
+		return sh, nil
+	}
+	// step 1 : the Runner's own pod
+	var self selfPod
+	if err := e.callJSON(ctx, http.MethodGet, "/pods/"+url.PathEscape(e.cfg.Self), nil, "", &self); err != nil {
+		return nil, fmt.Errorf("the runner's pod %s cannot be read: %v", e.cfg.Self, err)
+	}
+	sh.fsGroup = self.Spec.SecurityContext.FSGroup
+	// step 2 : each path's volume, given once to the job's pod
+	names := map[string]string{}
+	for _, m := range e.cfg.Mounts {
+		var best *volumeMount
+		for _, c := range self.Spec.Containers {
+			for i, vm := range c.VolumeMounts {
+				dest := strings.TrimSuffix(vm.MountPath, "/")
+				if (m.Source == dest || strings.HasPrefix(m.Source, dest+"/")) && (best == nil || len(vm.MountPath) > len(best.MountPath)) {
+					best = &c.VolumeMounts[i]
+				}
+			}
+		}
+		if best == nil {
+			return nil, fmt.Errorf("%s is on none of the volumes of the runner's pod %s", m.Source, e.cfg.Self)
+		}
+		if best.SubPathExpr != "" {
+			return nil, fmt.Errorf("%s is on the volume %s, mounted with a subPathExpr", m.Source, best.Name)
+		}
+		name, ok := names[best.Name]
+		if !ok {
+			name = fmt.Sprintf("shared-%d", len(names))
+			volume, node, err := e.volume(ctx, self, best.Name, name)
+			if err != nil {
+				return nil, fmt.Errorf("%s: %v", m.Source, err)
+			}
+			if node {
+				sh.node = self.Spec.NodeName
+			}
+			names[best.Name] = name
+			sh.volumes = append(sh.volumes, volume)
+		}
+		mount := map[string]any{"name": name, "mountPath": m.Target, "readOnly": best.ReadOnly || !m.Write}
+		rel := strings.TrimPrefix(strings.TrimPrefix(m.Source, strings.TrimSuffix(best.MountPath, "/")), "/")
+		if sub := strings.Trim(best.SubPath+"/"+rel, "/"); sub != "" {
+			mount["subPath"] = sub
+		}
+		sh.mounts = append(sh.mounts, mount)
+	}
+	return sh, nil
+}
+
+// volume is a job's pod's copy of one of the Runner's pod's volumes.
+//
+// Args:
+//
+//	ctx: its context.
+//	self: the Runner's pod.
+//	from: the volume's name in the Runner's pod.
+//	name: its name in the job's pod.
+//
+// Returns:
+//
+//	The volume, and true when it pins the job's pod to the Runner's node: a claim only
+//	ReadWriteOnce.
+//
+// Errors:
+//
+//	When it is no persistentVolumeClaim, secret or configMap, its claim cannot be read, or the
+//	claim is ReadWriteOncePod.
+func (e *Engine) volume(ctx context.Context, self selfPod, from, name string) (map[string]any, bool, error) {
+	for _, v := range self.Spec.Volumes {
+		if v.Name != from {
+			continue
+		}
+		switch {
+		case v.PersistentVolumeClaim != nil:
+			claim := v.PersistentVolumeClaim.ClaimName
+			var pvc struct {
+				Spec struct {
+					AccessModes []string `json:"accessModes"`
+				} `json:"spec"`
+			}
+			if err := e.callJSON(ctx, http.MethodGet, "/persistentvolumeclaims/"+url.PathEscape(claim), nil, "", &pvc); err != nil {
+				return nil, false, fmt.Errorf("the claim %s cannot be read: %v", claim, err)
+			}
+			modes := map[string]bool{}
+			for _, mode := range pvc.Spec.AccessModes {
+				modes[mode] = true
+			}
+			if modes["ReadWriteOncePod"] {
+				return nil, false, fmt.Errorf("the claim %s is ReadWriteOncePod: no other pod can mount it", claim)
+			}
+			volume := map[string]any{"name": name, "persistentVolumeClaim": map[string]any{"claimName": claim, "readOnly": v.PersistentVolumeClaim.ReadOnly}}
+			return volume, !modes["ReadWriteMany"] && !modes["ReadOnlyMany"], nil
+		case v.Secret != nil:
+			return map[string]any{"name": name, "secret": v.Secret}, false, nil
+		case v.ConfigMap != nil:
+			return map[string]any{"name": name, "configMap": v.ConfigMap}, false, nil
+		}
+		return nil, false, fmt.Errorf("the volume %s is no persistentVolumeClaim, secret or configMap", from)
+	}
+	// a mount names a volume of its pod: the API checks it
+	return nil, false, fmt.Errorf("the volume %s is not in the runner's pod", from)
 }
 
 // podInfo is what the Runner reads of a pod.
@@ -369,7 +602,7 @@ var stuck = map[string]bool{"ErrImagePull": true, "ImagePullBackOff": true, "Inv
 // get reads a pod.
 func (e *Engine) get(ctx context.Context, name string) (podInfo, error) {
 	var p podInfo
-	err := e.callJSON(ctx, http.MethodGet, "/"+url.PathEscape(name), nil, "", &p)
+	err := e.callJSON(ctx, http.MethodGet, "/pods/"+url.PathEscape(name), nil, "", &p)
 	return p, err
 }
 
@@ -414,12 +647,16 @@ func (e *Engine) waitRunning(ctx context.Context, name string) error {
 // Start starts a job's pod: created, waited for until its job container runs, its stdin
 // attached and the job written on it. A pod that cannot be started is removed.
 func (e *Engine) Start(ctx context.Context, spec engine.Spec, stdin io.Reader) (string, error) {
+	sh, err := e.sharedVolumes(ctx)
+	if err != nil {
+		return "", fmt.Errorf("RTE_JOB_MOUNTS: %v", err)
+	}
 	var created podInfo
-	if err := e.callJSON(ctx, http.MethodPost, "", e.pod(spec), "application/json", &created); err != nil {
+	if err := e.callJSON(ctx, http.MethodPost, "/pods", e.pod(spec, sh), "application/json", &created); err != nil {
 		return "", err
 	}
 	name := created.Metadata.Name
-	err := e.waitRunning(ctx, name)
+	err = e.waitRunning(ctx, name)
 	if err == nil {
 		err = e.attach(ctx, name, stdin)
 	}
@@ -490,7 +727,7 @@ func (e *Engine) attach(ctx context.Context, name string, stdin io.Reader) error
 
 // Logs reads a pod's job container's output from its start, followed to its end.
 func (e *Engine) Logs(ctx context.Context, name string) (io.ReadCloser, error) {
-	res, err := e.call(ctx, http.MethodGet, "/"+url.PathEscape(name)+"/log?container=job&follow=true", nil, "")
+	res, err := e.call(ctx, http.MethodGet, "/pods/"+url.PathEscape(name)+"/log?container=job&follow=true", nil, "")
 	if err != nil {
 		return nil, err
 	}
@@ -516,12 +753,12 @@ func (e *Engine) State(ctx context.Context, name string) (engine.State, error) {
 // Stop stops a pod: its active deadline lowered to a second, so the kubelet sends its job a
 // SIGTERM, then a SIGKILL after StopSeconds, and keeps the pod.
 func (e *Engine) Stop(ctx context.Context, name string) error {
-	return e.callJSON(ctx, http.MethodPatch, "/"+url.PathEscape(name), map[string]any{"spec": map[string]any{"activeDeadlineSeconds": 1}}, "application/strategic-merge-patch+json", nil)
+	return e.callJSON(ctx, http.MethodPatch, "/pods/"+url.PathEscape(name), map[string]any{"spec": map[string]any{"activeDeadlineSeconds": 1}}, "application/strategic-merge-patch+json", nil)
 }
 
 // Remove removes a pod at once ; one gone already is no error.
 func (e *Engine) Remove(ctx context.Context, name string) error {
-	err := e.callJSON(ctx, http.MethodDelete, "/"+url.PathEscape(name)+"?gracePeriodSeconds=0", nil, "", nil)
+	err := e.callJSON(ctx, http.MethodDelete, "/pods/"+url.PathEscape(name)+"?gracePeriodSeconds=0", nil, "", nil)
 	if notFound(err) {
 		return nil
 	}
@@ -533,7 +770,7 @@ func (e *Engine) List(ctx context.Context) ([]engine.Found, error) {
 	var list struct {
 		Items []podInfo `json:"items"`
 	}
-	if err := e.callJSON(ctx, http.MethodGet, "?labelSelector="+url.QueryEscape(LabelRunner+"="+labelValue(e.cfg.Runner)), nil, "", &list); err != nil {
+	if err := e.callJSON(ctx, http.MethodGet, "/pods?labelSelector="+url.QueryEscape(LabelRunner+"="+labelValue(e.cfg.Runner)), nil, "", &list); err != nil {
 		return nil, err
 	}
 	var found []engine.Found

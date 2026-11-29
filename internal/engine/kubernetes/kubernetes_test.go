@@ -51,6 +51,11 @@ type api struct {
 	closeAttach chan struct{}
 	// dropToken removes the token file once a pod runs
 	dropToken string
+	// raw are answers given as they are, by their "METHOD /path": the Runner's own pod
+	// (GET /<name>), a claim (GET /persistentvolumeclaims/<name>)
+	raw map[string]string
+	// calls counts the calls, by their "METHOD /path"
+	calls map[string]int
 }
 
 const running = `{"phase":"Running","initContainerStatuses":[{"name":"agent","state":{"terminated":{"exitCode":0}}}],"containerStatuses":[{"name":"job","state":{"running":{}}}]}`
@@ -58,7 +63,8 @@ const running = `{"phase":"Running","initContainerStatuses":[{"name":"agent","st
 // newAPI starts a fake API.
 func newAPI(t *testing.T) *api {
 	t.Helper()
-	a := &api{pods: map[string]*fakePod{}, token: "tok", protocol: "v5.channel.k8s.io", statuses: []string{`{"phase":"Pending"}`, running}, fail: map[string][2]string{}}
+	a := &api{pods: map[string]*fakePod{}, token: "tok", protocol: "v5.channel.k8s.io", statuses: []string{`{"phase":"Pending"}`, running}, fail: map[string][2]string{},
+		raw: map[string]string{}, calls: map[string]int{}}
 	a.srv = httptest.NewTLSServer(a)
 	t.Cleanup(a.srv.Close)
 	return a
@@ -84,9 +90,17 @@ func (a *api) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, "Unauthorized")
 		return
 	}
-	path := strings.TrimPrefix(r.URL.Path, "/api/v1/namespaces/jobs/pods")
+	// a pod's path without its /pods, any other resource's with its own
+	path := strings.TrimPrefix(r.URL.Path, "/api/v1/namespaces/jobs")
+	path = strings.TrimPrefix(path, "/pods")
 	call := r.Method + " " + path
 	a.mu.Lock()
+	a.calls[call]++
+	if raw, ok := a.raw[call]; ok {
+		a.mu.Unlock()
+		fmt.Fprint(w, raw)
+		return
+	}
 	for prefix, f := range a.fail {
 		if strings.HasPrefix(call, prefix) {
 			a.mu.Unlock()
@@ -265,9 +279,16 @@ func TestStart(t *testing.T) {
 			`"imagePullSecrets":[{"name":"regcred"}]`, `"command":["cp","/usr/local/bin/ansibleforms-rte-runner","/.ansibleforms/ansibleforms-rte-runner"]`,
 			`"image":"my/runner:1"`, `"image":"rte:1"`, `"command":["/.ansibleforms/ansibleforms-rte-runner","job"]`, `"stdin":true`, `"stdinOnce":true`,
 			`{"name":"AF_JOB_LOGS","value":"off"}`, `"runAsNonRoot":true`, `"runAsUser":1000`, `"seccompProfile":{"type":"RuntimeDefault"}`,
-			`"allowPrivilegeEscalation":false`, `"capabilities":{"drop":["ALL"]}`, `{"name":"LOG_LEVEL","value":"debug"}`, `{"name":"ODD","value":""}`, `"readOnly":true`} {
+			`"allowPrivilegeEscalation":false`, `"capabilities":{"drop":["ALL"]}`, `{"name":"LOG_LEVEL","value":"debug"}`, `{"name":"ODD","value":""}`, `"readOnly":true`,
+			`"volumes":[{"emptyDir":{},"name":"agent"}]`} {
 			if !strings.Contains(string(raw), want) {
 				t.Errorf("%s: the pod has no %s: %s", protocol, want, raw)
+			}
+		}
+		// without RTE_JOB_MOUNTS : no volume of the Runner's, no node, no fsGroup
+		for _, unwanted := range []string{`"affinity"`, `"fsGroup"`, `"shared-`} {
+			if strings.Contains(string(raw), unwanted) {
+				t.Errorf("%s: the pod has %s: %s", protocol, unwanted, raw)
 			}
 		}
 		if p.labels[LabelJob] != "7" || p.labels[LabelRunner] != "rte-test-8000" {
@@ -360,17 +381,17 @@ func TestCalls(t *testing.T) {
 	a := newAPI(t)
 	e := engineOn(t, a)
 	ctx := context.Background()
-	bad := *e
+	bad := engineOn(t, a)
 	bad.cfg.API = "https://[::1"
 	if _, err := bad.State(ctx, "p"); err == nil {
 		t.Error("an address that is none")
 	}
-	none := *e
+	none := engineOn(t, a)
 	none.cfg.TokenFile = ""
 	if _, err := none.List(ctx); err == nil || !strings.Contains(err.Error(), "Unauthorized (401)") {
 		t.Errorf("no token: %v", err)
 	}
-	gone := *e
+	gone := engineOn(t, a)
 	gone.cfg.TokenFile = filepath.Join(t.TempDir(), "none")
 	if _, err := gone.Logs(ctx, "p"); err == nil || !strings.Contains(err.Error(), "token cannot be read") {
 		t.Errorf("a token that cannot be read: %v", err)
@@ -459,5 +480,131 @@ func TestLabelValue(t *testing.T) {
 	}
 	if v := labelValue("-x-"); v != "x" {
 		t.Errorf("%s", v)
+	}
+}
+
+// runnerPod is the Runner's own pod as the API answers it: its node, its fsGroup, a claim at
+// /app/dist/persistent under an emptyDir at /app, a secret and a config map (with a subPath), a
+// volume of a kind a job's pod does not get, one mounted with a subPathExpr, and a mount whose
+// volume is missing.
+const runnerPod = `{"spec":{"nodeName":"node-1","securityContext":{"fsGroup":1000},
+	"volumes":[{"name":"scratch","emptyDir":{}},{"name":"data","persistentVolumeClaim":{"claimName":"af-data"}},
+		{"name":"keys","secret":{"secretName":"af-keys","defaultMode":288}},{"name":"cfg","configMap":{"name":"af-cfg"}},
+		{"name":"logs","persistentVolumeClaim":{"claimName":"af-logs","readOnly":true}},
+		{"name":"host","hostPath":{"path":"/srv"}},{"name":"expr","emptyDir":{}}],
+	"containers":[{"name":"runner","volumeMounts":[{"name":"scratch","mountPath":"/app"},{"name":"data","mountPath":"/app/dist/persistent"},
+		{"name":"keys","mountPath":"/etc/af/keys/","readOnly":true},{"name":"cfg","mountPath":"/etc/af/cfg","subPath":"conf"},
+		{"name":"logs","mountPath":"/logs"}]},
+	{"name":"sidecar","volumeMounts":[{"name":"host","mountPath":"/srv"},{"name":"expr","mountPath":"/expr","subPathExpr":"$(POD_NAME)"},
+		{"name":"lost","mountPath":"/lost"}]}]}}`
+
+// mountsOn makes an engine on a fake API whose Runner's pod is runnerPod, its claim af-data of
+// the access modes given.
+func mountsOn(t *testing.T, modes string, mounts ...Mount) (*api, *Engine) {
+	t.Helper()
+	a := newAPI(t)
+	a.raw["GET /af-runner-0"] = runnerPod
+	a.raw["GET /persistentvolumeclaims/af-data"] = `{"spec":{"accessModes":` + modes + `}}`
+	a.raw["GET /persistentvolumeclaims/af-logs"] = `{"spec":{"accessModes":["ReadOnlyMany"]}}`
+	e := engineOn(t, a)
+	e.cfg.Self, e.cfg.Mounts = "af-runner-0", mounts
+	return a, e
+}
+
+// TestJobMounts checks the Runner's pod's volumes in a job's pod (RTE_JOB_MOUNTS): each path on
+// the volume of the longest mount that holds it, a volume given once with a subPath for each
+// path below its mount, read-only unless rw (and always when the Runner's mount is), a secret
+// and a config map as the Runner's pod has them, the Runner's fsGroup kept ; a claim only
+// ReadWriteOnce pins the pod to the Runner's node, ReadWriteMany and ReadOnlyMany do not. The
+// Runner's pod is read once.
+func TestJobMounts(t *testing.T) {
+	was := pollEvery
+	pollEvery = time.Millisecond
+	defer func() { pollEvery = was }()
+	mounts := []Mount{
+		{Source: "/app/dist/persistent/ssh", Target: "/home/node/.ssh"},
+		{Source: "/app/dist/persistent/vars", Target: "/vars", Write: true},
+		{Source: "/etc/af/keys", Target: "/etc/af/keys", Write: true},
+		{Source: "/etc/af/cfg/ansible.cfg", Target: "/etc/ansible/ansible.cfg"},
+		{Source: "/logs", Target: "/logs", Write: true},
+	}
+	pin := `"affinity":{"nodeAffinity":{"requiredDuringSchedulingIgnoredDuringExecution":{"nodeSelectorTerms":[{"matchFields":[{"key":"metadata.name","operator":"In","values":["node-1"]}]}]}}}`
+	for modes, pinned := range map[string]bool{`["ReadWriteOnce"]`: true, `["ReadWriteOnce","ReadWriteMany"]`: false, `["ReadOnlyMany"]`: false} {
+		a, e := mountsOn(t, modes, mounts...)
+		for i := range 2 {
+			if _, err := e.Start(context.Background(), engine.Spec{JobID: int64(i), Image: "rte:1"}, strings.NewReader("")); err != nil {
+				t.Fatalf("%s: %v", modes, err)
+			}
+		}
+		a.mu.Lock()
+		if a.calls["GET /af-runner-0"] != 1 || a.calls["GET /persistentvolumeclaims/af-data"] != 1 {
+			t.Errorf("%s: the runner's pod read %d times, its claim %d", modes, a.calls["GET /af-runner-0"], a.calls["GET /persistentvolumeclaims/af-data"])
+		}
+		for name, p := range a.pods {
+			raw, _ := json.Marshal(p.spec)
+			for _, want := range []string{
+				`"volumes":[{"emptyDir":{},"name":"agent"},{"name":"shared-0","persistentVolumeClaim":{"claimName":"af-data","readOnly":false}},` +
+					`{"name":"shared-1","secret":{"defaultMode":288,"secretName":"af-keys"}},{"configMap":{"name":"af-cfg"},"name":"shared-2"},` +
+					`{"name":"shared-3","persistentVolumeClaim":{"claimName":"af-logs","readOnly":true}}]`,
+				`"volumeMounts":[{"mountPath":"/.ansibleforms","name":"agent","readOnly":true},` +
+					`{"mountPath":"/home/node/.ssh","name":"shared-0","readOnly":true,"subPath":"ssh"},` +
+					`{"mountPath":"/vars","name":"shared-0","readOnly":false,"subPath":"vars"},` +
+					`{"mountPath":"/etc/af/keys","name":"shared-1","readOnly":true},` +
+					`{"mountPath":"/etc/ansible/ansible.cfg","name":"shared-2","readOnly":true,"subPath":"conf/ansible.cfg"},` +
+					`{"mountPath":"/logs","name":"shared-3","readOnly":false}]`,
+				`"fsGroup":1000`, `"runAsNonRoot":true`,
+			} {
+				if !strings.Contains(string(raw), want) {
+					t.Errorf("%s: the pod %s has no %s: %s", modes, name, want, raw)
+				}
+			}
+			if strings.Contains(string(raw), pin) != pinned {
+				t.Errorf("%s: pinned to the runner's node %v: %s", modes, !pinned, raw)
+			}
+		}
+		a.mu.Unlock()
+	}
+}
+
+// TestJobMountsRefused checks the mounts a job's pod cannot get, each said and no pod made: the
+// Runner's pod that cannot be read, a path on none of its volumes, on a volume mounted with a
+// subPathExpr, on a volume of another kind, on a volume missing from the pod, on a claim that
+// cannot be read or that is ReadWriteOncePod. Once the cause is gone, the next job gets them.
+func TestJobMountsRefused(t *testing.T) {
+	was := pollEvery
+	pollEvery = time.Millisecond
+	defer func() { pollEvery = was }()
+	for source, want := range map[string]string{
+		"/nowhere":    "/nowhere is on none of the volumes of the runner's pod af-runner-0",
+		"/expr/x":     "/expr/x is on the volume expr, mounted with a subPathExpr",
+		"/srv/roles":  "/srv/roles: the volume host is no persistentVolumeClaim, secret or configMap",
+		"/lost":       "/lost: the volume lost is not in the runner's pod",
+		"/app/x":      "/app/x: the volume scratch is no persistentVolumeClaim, secret or configMap",
+		"/app/dist/p": "/app/dist/p: the volume scratch is no persistentVolumeClaim, secret or configMap",
+	} {
+		a, e := mountsOn(t, `["ReadWriteOnce"]`, Mount{Source: source, Target: "/x"})
+		if _, err := e.Start(context.Background(), engine.Spec{Image: "rte:1"}, strings.NewReader("")); err == nil || err.Error() != "RTE_JOB_MOUNTS: "+want {
+			t.Errorf("%s: %v", source, err)
+		}
+		if n, _ := a.pod(); n != "" {
+			t.Errorf("%s: a pod %s made", source, n)
+		}
+	}
+	a, e := mountsOn(t, `["ReadWriteOncePod"]`, Mount{Source: "/app/dist/persistent", Target: "/data"})
+	if _, err := e.Start(context.Background(), engine.Spec{Image: "rte:1"}, strings.NewReader("")); err == nil || !strings.Contains(err.Error(), "the claim af-data is ReadWriteOncePod") {
+		t.Errorf("a ReadWriteOncePod claim: %v", err)
+	}
+	delete(a.raw, "GET /persistentvolumeclaims/af-data")
+	if _, err := e.Start(context.Background(), engine.Spec{Image: "rte:1"}, strings.NewReader("")); err == nil || !strings.Contains(err.Error(), "the claim af-data cannot be read") {
+		t.Errorf("a claim that cannot be read: %v", err)
+	}
+	delete(a.raw, "GET /af-runner-0")
+	if _, err := e.Start(context.Background(), engine.Spec{Image: "rte:1"}, strings.NewReader("")); err == nil || !strings.Contains(err.Error(), "the runner's pod af-runner-0 cannot be read") {
+		t.Errorf("a runner's pod that cannot be read: %v", err)
+	}
+	a.raw["GET /af-runner-0"] = runnerPod
+	a.raw["GET /persistentvolumeclaims/af-data"] = `{"spec":{"accessModes":["ReadWriteMany"]}}`
+	if _, err := e.Start(context.Background(), engine.Spec{Image: "rte:1"}, strings.NewReader("")); err != nil {
+		t.Errorf("once the claim can be read: %v", err)
 	}
 }

@@ -57,7 +57,7 @@ Any controller of the same socket contract works, whatever its release; [.env.ex
 
 ## Host folders in the jobs
 
-Like AWX's "Paths to expose to isolated jobs", `RTE_JOB_MOUNTS` gives every job's container host folders or files, on Docker and Podman.
+Like AWX's "Paths to expose to isolated jobs", `RTE_JOB_MOUNTS` gives every job's container host folders or files.
 It is a comma separated list of `host:container[:ro|rw]`, read-only unless `rw`, for an `ansible.cfg`, roles, collections or python packages kept on the host:
 
 ```bash
@@ -66,7 +66,7 @@ RTE_JOB_MOUNTS=/app/dist/persistent/ansible/roles:/etc/ansible/roles,/app/dist/p
 
 The first path is the Runner's own: in a container of the same engine it finds its own mounts and gives the job the host's folder behind them.
 Run directly on a host, the Runner's paths are the host's.
-`PYTHONPATH`, when set on the Runner, reaches the jobs too. On Kubernetes, build what the jobs need into `RTE_IMAGE` instead.
+`PYTHONPATH`, when set on the Runner, reaches the jobs too. On Kubernetes the same setting mounts the Runner pod's volumes, below.
 
 ## An image per job
 
@@ -95,6 +95,7 @@ The Runner's service account needs this Role, which [deploy/kubernetes-rbac.yaml
 | `pods` | create, get, list, patch, delete | Make a job's pod, follow it, stop it (its deadline lowered), remove it |
 | `pods/log` | get | Read the job's lines |
 | `pods/attach` | create, get | Write the job on the pod's stdin |
+| `persistentvolumeclaims` | get | Read a claim's access modes, for `RTE_JOB_MOUNTS` (its own pod is read with `pods` get) |
 
 [deploy/kubernetes-rbac.yaml](deploy/kubernetes-rbac.yaml) makes the service account `af-runner`, that Role and its binding:
 
@@ -103,6 +104,31 @@ kubectl apply -n <namespace> -f deploy/kubernetes-rbac.yaml
 ```
 
 Run the Runner's pod with `serviceAccountName: af-runner`. Private images take `RTE_IMAGE_PULL_SECRETS`.
+
+### The Runner's volumes in the jobs
+
+On Kubernetes, `RTE_JOB_MOUNTS` takes the same `runner:job[:ro|rw]` entries, the first path on one of the Runner pod's volumes.
+Each job's pod mounts that volume at the second path, a subPath for a folder below the Runner's mount, read-only unless `rw`:
+
+```yaml
+env:
+  - name: RTE_JOB_MOUNTS
+    value: /app/dist/persistent/ssh:/home/node/.ssh,/app/dist/persistent/vars:/vars
+  - name: POD_NAME
+    valueFrom: { fieldRef: { fieldPath: metadata.name } }
+```
+
+The Runner reads its own pod (`POD_NAME`, else its host name) and the claims of its volumes, once, on the first job.
+The volume may be a persistentVolumeClaim, a secret or a configMap, and the jobs' pods stay in the Runner's namespace:
+
+| Volume | What the job's pod gets |
+|---|---|
+| A claim only `ReadWriteOnce` | The claim, the pod pinned to the Runner's node by a required node affinity |
+| A claim `ReadWriteMany` or `ReadOnlyMany` | The claim, on any node |
+| A secret or a configMap | The same secret or configMap, as the Runner's pod has it |
+
+The Runner's `fsGroup` goes to the jobs' pods with them, so their files read as they do for the Runner.
+A `ReadWriteOncePod` claim, an emptyDir or a hostPath cannot be shared, and the job fails, saying why.
 
 ## Contributing
 

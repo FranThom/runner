@@ -8,7 +8,7 @@
 #     -v /var/run/docker.sock:/var/run/docker.sock --group-add <the socket's group> \
 #     -v af-runner:/app/dist/persistent ghcr.io/ansibleforms/ansibleforms-rte-runner
 #
-# On Kubernetes it needs a Role on pods, pods/log and pods/attach (the README lists it).
+# On Kubernetes it needs a Role on pods, pods/log, pods/attach and persistentvolumeclaims (the README lists it).
 
 # the Runner, compiled once on the build host for each target architecture (no emulation)
 FROM --platform=$BUILDPLATFORM golang:1.27-trixie@sha256:430985542100b871e108ccc00e8dcc5eef08ca14ee5825e98ebf563d8ffec4ee AS build

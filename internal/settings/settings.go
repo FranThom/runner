@@ -273,10 +273,32 @@ func Namespace() string {
 	if v := strings.TrimSpace(os.Getenv("RTE_NAMESPACE")); v != "" {
 		return v
 	}
+	return OwnNamespace()
+}
+
+// OwnNamespace is the namespace of the Runner's own pod, as its service account says.
+//
+// Returns:
+//
+//	The namespace, default when the service account does not say it.
+func OwnNamespace() string {
 	if raw, err := os.ReadFile(filepath.Join(ServiceAccount, "namespace")); err == nil && strings.TrimSpace(string(raw)) != "" {
 		return strings.TrimSpace(string(raw))
 	}
 	return "default"
+}
+
+// PodName is the name of the Runner's own pod (POD_NAME, set from the downward API), else its
+// host name: a pod's host name is its name, unless its spec sets another one.
+//
+// Returns:
+//
+//	The pod's name.
+func PodName() string {
+	if v := strings.TrimSpace(os.Getenv("POD_NAME")); v != "" {
+		return v
+	}
+	return Hostname()
 }
 
 // RunnerImage is the Runner's own image, which a job's pod copies its binary from
@@ -417,7 +439,8 @@ func JobEnv() []string {
 // JobMount is a host folder or file each job's container gets (RTE_JOB_MOUNTS).
 type JobMount struct {
 	// Host is the path as the Runner sees it: in a container of the same engine, translated to
-	// the host's through that container's mounts ; else the host's own.
+	// the host's through that container's mounts ; else the host's own. On Kubernetes, a path
+	// under one of the Runner's pod's volumes, which the job's pod mounts.
 	Host string
 	// Container is where the job sees it.
 	Container string
@@ -426,8 +449,10 @@ type JobMount struct {
 }
 
 // JobMounts are the host folders and files each job's container gets, as AWX's "Paths to expose
-// to isolated jobs": RTE_JOB_MOUNTS, a comma separated list of host:container[:ro|rw]. Docker
-// and Podman only ; read-only unless rw.
+// to isolated jobs": RTE_JOB_MOUNTS, a comma separated list of host:container[:ro|rw], read-only
+// unless rw. On Docker and Podman the first path is a host's folder or file ; on Kubernetes it
+// is under one of the Runner's pod's volumes (a persistentVolumeClaim, a secret or a configMap),
+// which each job's pod mounts.
 //
 // Returns:
 //
@@ -607,8 +632,9 @@ func Problems() []string {
 	}
 	if mounts, err := JobMounts(); err != nil {
 		problems = append(problems, err.Error())
-	} else if len(mounts) > 0 && Engine() == "kubernetes" {
-		problems = append(problems, "RTE_JOB_MOUNTS is for docker or podman: on kubernetes, build what the jobs need into RTE_IMAGE")
+	} else if len(mounts) > 0 && Engine() == "kubernetes" && Namespace() != OwnNamespace() {
+		// a pod mounts only the claims, secrets and config maps of its own namespace
+		problems = append(problems, fmt.Sprintf("RTE_JOB_MOUNTS on kubernetes needs the jobs' pods in the Runner's own namespace %s, not RTE_NAMESPACE=%s", OwnNamespace(), Namespace()))
 	}
 	if len(Token()) < 16 {
 		problems = append(problems, "set RTE_TOKEN (at least 16 characters)")

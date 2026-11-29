@@ -259,8 +259,19 @@ func TestKubernetes(t *testing.T) {
 		t.Error("the pod's namespace")
 	}
 	t.Setenv("RTE_NAMESPACE", " jobs ")
-	if Namespace() != "jobs" {
+	if Namespace() != "jobs" || OwnNamespace() != "forms" {
 		t.Error("RTE_NAMESPACE")
+	}
+	wasHost := hostname
+	defer func() { hostname = wasHost }()
+	hostname = func() (string, error) { return "af-runner-0", nil }
+	t.Setenv("POD_NAME", "")
+	if PodName() != "af-runner-0" {
+		t.Errorf("the pod's name from its host name: %s", PodName())
+	}
+	t.Setenv("POD_NAME", " af-runner-7d9 ")
+	if PodName() != "af-runner-7d9" {
+		t.Errorf("POD_NAME: %s", PodName())
 	}
 	if !strings.HasPrefix(RunnerImage(), "ghcr.io/ansibleforms/ansibleforms-rte-runner:") {
 		t.Errorf("runner image %s", RunnerImage())
@@ -286,7 +297,7 @@ func TestKubernetes(t *testing.T) {
 }
 
 // TestJobMounts checks RTE_JOB_MOUNTS: read-only by default, rw on demand, refused entries, and
-// refused on kubernetes.
+// refused on kubernetes when the jobs' pods are in another namespace than the Runner's.
 func TestJobMounts(t *testing.T) {
 	t.Setenv("RTE_JOB_MOUNTS", "")
 	if m, err := JobMounts(); err != nil || len(m) != 0 {
@@ -312,9 +323,18 @@ func TestJobMounts(t *testing.T) {
 	}
 	t.Setenv("RTE_JOB_MOUNTS", "/a:/b")
 	t.Setenv("RTE_ENGINE", "kubernetes")
-	if p := Problems(); len(p) != 1 || !strings.Contains(p[0], "docker or podman") {
+	was := ServiceAccount
+	defer func() { ServiceAccount = was }()
+	ServiceAccount = t.TempDir()
+	t.Setenv("RTE_NAMESPACE", "")
+	if p := Problems(); len(p) != 0 {
 		t.Errorf("mounts on kubernetes: %v", p)
 	}
+	t.Setenv("RTE_NAMESPACE", "jobs")
+	if p := Problems(); len(p) != 1 || !strings.Contains(p[0], "own namespace default, not RTE_NAMESPACE=jobs") {
+		t.Errorf("mounts on kubernetes in another namespace: %v", p)
+	}
+	t.Setenv("RTE_NAMESPACE", "")
 	t.Setenv("RTE_ENGINE", "docker")
 	if p := Problems(); len(p) != 0 {
 		t.Errorf("mounts on docker: %v", p)

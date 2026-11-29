@@ -308,7 +308,7 @@ func TestRunKubernetes(t *testing.T) {
 }
 
 // TestNewEngine checks the engine RTE_ENGINE names: Docker's socket, or the cluster of the pod's
-// service account (its certificate authority one, or none).
+// service account (its certificate authority one, or none), with the mounts of RTE_JOB_MOUNTS.
 func TestNewEngine(t *testing.T) {
 	t.Setenv("RTE_ENGINE", "podman")
 	t.Setenv("RTE_ENGINE_SOCKET", "/x.sock")
@@ -317,7 +317,9 @@ func TestNewEngine(t *testing.T) {
 		strings.Join(eng.(*docker.Engine).Binds, ",") != "/srv/roles:/etc/ansible/roles:ro,/srv/py:/py:rw" {
 		t.Errorf("podman: %s %v", where, err)
 	}
-	t.Setenv("RTE_JOB_MOUNTS", "")
+	// on kubernetes, the paths of the Runner's own pod its jobs' pods mount
+	t.Setenv("RTE_JOB_MOUNTS", "/app/dist/persistent/ssh:/home/node/.ssh")
+	t.Setenv("POD_NAME", "af-runner-0")
 	t.Setenv("RTE_ENGINE", "kubernetes")
 	t.Setenv("KUBERNETES_SERVICE_HOST", "10.96.0.1")
 	t.Setenv("KUBERNETES_SERVICE_PORT", "443")

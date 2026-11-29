@@ -132,7 +132,12 @@ func newEngine(binary string) (engine.Engine, string, error) {
 		return nil, "", err
 	}
 	cfg.Namespace, cfg.Runner, cfg.RunnerImage = settings.Namespace(), settings.NodeID(), settings.RunnerImage()
-	cfg.PullSecrets, cfg.Env = settings.PullSecrets(), settings.JobEnv()
+	cfg.PullSecrets, cfg.Env, cfg.Self = settings.PullSecrets(), settings.JobEnv(), settings.PodName()
+	// checked by Problems before the Runner starts
+	mounts, _ := settings.JobMounts()
+	for _, m := range mounts {
+		cfg.Mounts = append(cfg.Mounts, kubernetes.Mount{Source: m.Host, Target: m.Container, Write: m.Write})
+	}
 	eng, err := kubernetes.New(cfg)
 	if err != nil {
 		return nil, "", err
