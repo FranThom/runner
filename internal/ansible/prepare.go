@@ -396,13 +396,17 @@ func Args(extravars map[string]any, f Files) []string {
 	if f.Vault {
 		args = append(args, "--vault-password-file=/bin/cat")
 	}
+	// none when the form names none (inventory: ""), as the controller's own Runner does : an
+	// empty -i would make ansible read every file of the playbook's folder as an inventory
 	var inventories []any
 	switch inv := extravars["__inventory__"].(type) {
 	case nil:
 	case []any:
 		inventories = inv
 	default:
-		inventories = []any{inv}
+		if truthy(inv) {
+			inventories = []any{inv}
+		}
 	}
 	for _, i := range inventories {
 		if s, ok := i.(string); ok {

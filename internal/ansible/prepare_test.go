@@ -113,6 +113,10 @@ func TestArgs(t *testing.T) {
 	if got := strings.Join(Args(map[string]any{"__verbosity__": 9.0}, Files{Extravars: "e", Hidden: "h"}), " "); got != "-e @e -e @h -vvvvv " {
 		t.Errorf("args %q", got)
 	}
+	// a form without an inventory (inventory: "") : no -i at all
+	if got := strings.Join(Args(map[string]any{"__inventory__": "", "__playbook__": "p"}, Files{Extravars: "e", Hidden: "h"}), " "); got != "-e @e -e @h p" {
+		t.Errorf("no inventory %q", got)
+	}
 }
 
 // TestPlaybookEnv checks the application's and the Runner's variables never reach a playbook.

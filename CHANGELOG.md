@@ -15,6 +15,7 @@ The changes made to the Runner between two releases wait under Unreleased and go
 
 - **Outbound by default:** a Runner started without `RTE_MODE` dials the controller, as the README shows
 - **Restricted namespaces:** the jobs' pods meet the restricted Pod Security Standard
+- **No inventory:** a form without one no longer has ansible read every file of the playbook's folder as one
 
 ## 7.8.0
 
