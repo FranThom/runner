@@ -5,6 +5,10 @@ The changes made to the Runner between two releases wait under Unreleased and go
 
 ## Unreleased
 
+## 7.9.0
+
+The RTE Runner of [AnsibleForms 7.9.0](https://github.com/ansibleforms/ansibleforms/releases/tag/7.9.0).
+
 ### Added
 
 - **Host folders in the jobs:** `RTE_JOB_MOUNTS` mounts host folders into every job's container, on Docker and Podman
