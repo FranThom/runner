@@ -174,6 +174,86 @@ func RepoFolder(repoPath, name string) (string, error) {
 	return filepath.Join(repoPath, name), nil
 }
 
+// maxRepoPathLength is the longest folder a repository reads as its root, as the controller keeps it.
+const maxRepoPathLength = 250
+
+// NormalizeRepoPath checks the folder a repository reads as its root, as the controller does
+// (Repo.normalizeRepoPath in the application): relative to its checkout, each folder a plain name
+// (no leading /, no . nor .., no empty folder, no hidden one), its trailing slashes dropped.
+//
+// Args:
+//
+//	value: the folder given ("" : the whole checkout).
+//
+// Returns:
+//
+//	The folder, normalised ("" : none).
+//
+// Errors:
+//
+//	When it is not a folder inside the repository, saying why.
+func NormalizeRepoPath(value string) (string, error) {
+	// step 1 : trimmed, its trailing slashes dropped (prod/ is prod)
+	text := strings.TrimRight(strings.TrimSpace(value), "/")
+	if text == "" {
+		return "", nil
+	}
+	// step 2 : relative, each folder a plain name
+	if strings.HasPrefix(text, "/") {
+		return "", fmt.Errorf("Invalid repository folder: %s. It is relative to the repository: no leading /.", text)
+	}
+	if len(text) > maxRepoPathLength {
+		return "", fmt.Errorf("Invalid repository folder: it is longer than %d characters.", maxRepoPathLength)
+	}
+	for _, part := range strings.Split(text, "/") {
+		switch {
+		case part == "":
+			return "", fmt.Errorf("Invalid repository folder: %s. It has an empty folder (//).", text)
+		case part == "." || part == "..":
+			return "", fmt.Errorf("Invalid repository folder: %s. It must stay inside the repository: no . nor .. in it.", text)
+		case !ValidRepoName(part):
+			return "", fmt.Errorf("Invalid repository folder: %s. Each folder has letters, digits, dots, dashes and underscores only, not starting with a dot.", text)
+		}
+	}
+	return text, nil
+}
+
+// ContentFolder is a repository's root: its checkout under the repositories folder, or the folder
+// of it the controller reads as its root. A folder the checkout does not have refuses the job,
+// never read as the whole checkout or an empty one.
+//
+// Args:
+//
+//	repoPath: the repositories folder (REPO_PATH).
+//	name: the repository.
+//	sub: the folder it reads as its root ("" : the whole checkout).
+//
+// Returns:
+//
+//	The folder.
+//
+// Errors:
+//
+//	When the name or the folder is not valid, or the folder is not in the checkout.
+func ContentFolder(repoPath, name, sub string) (string, error) {
+	checkout, err := RepoFolder(repoPath, name)
+	if err != nil {
+		return "", err
+	}
+	rel, err := NormalizeRepoPath(sub)
+	if err != nil {
+		return "", err
+	}
+	if rel == "" {
+		return checkout, nil
+	}
+	folder := filepath.Join(checkout, filepath.FromSlash(rel))
+	if !isDir(folder) {
+		return "", fmt.Errorf("Repository '%s' reads its folder '%s', which is not in its checkout on this Runner. Add the folder in git, or change the repository's folder.", name, rel)
+	}
+	return folder, nil
+}
+
 // exists tells whether a path exists.
 //
 // Args:

@@ -729,6 +729,14 @@ func TestRunJobContainer(t *testing.T) {
 	if m := end(56)["message"].(string); !strings.Contains(m, "Invalid repository name") {
 		t.Errorf("a playbook folder that is not one: %s", m)
 	}
+	repos := t.TempDir()
+	t.Setenv("REPO_PATH", repos)
+	_ = os.MkdirAll(filepath.Join(repos, "inv"), 0o700)
+	send(t, conn, socket.Message{"t": "run", "jobId": 57, "contract": socket.SocketContract, "sealed": sealed(t, 57, map[string]any{}),
+		"paths": map[string]any{"inventoryRepos": []any{"inv"}, "folders": map[string]any{"inv": "prod"}}})
+	if m := end(57)["message"].(string); !strings.Contains(m, "Repository 'inv' reads its folder 'prod', which is not in its checkout") {
+		t.Errorf("an inventory repository's folder not in its checkout: %s", m)
+	}
 }
 
 // TestRunJobAckedFirst checks a job whose items were all acked before its run let go: removed
@@ -980,9 +988,43 @@ func TestPaths(t *testing.T) {
 	if _, err := playbookDir(map[string]any{"playbookRepo": "plain", "playbookRoot": true}, "", true)(""); err == nil {
 		t.Error("a repository's root, its files sent without playbooks")
 	}
-	roots := inventoryRoots(map[string]any{"inventoryRepos": []any{"a", 1.0, "../b"}})
-	if len(roots) != 2 || roots[0].Dir != "/inv" || roots[1].Repository != "a" {
-		t.Errorf("roots %v", roots)
+	roots, err := inventoryRoots(map[string]any{"inventoryRepos": []any{"a", 1.0, "../b"}})
+	if err != nil || len(roots) != 2 || roots[0].Dir != "/inv" || roots[1].Repository != "a" || roots[1].Dir != filepath.Join(repos, "a") {
+		t.Errorf("roots %v %v", roots, err)
+	}
+	// a repository's folder read as its root (paths.folders): its playbooks and inventories there
+	_ = os.MkdirAll(filepath.Join(repos, "sub", "envs", "prod", "playbooks"), 0o700)
+	_ = os.MkdirAll(filepath.Join(repos, "sub", "dev"), 0o700)
+	folders := map[string]any{"sub": "envs/prod/", "plain": "", "other": 1.0}
+	for _, c := range []struct {
+		paths map[string]any
+		want  string
+	}{
+		{map[string]any{"playbookRepo": "sub", "folders": folders}, filepath.Join(repos, "sub", "envs", "prod", "playbooks")},
+		{map[string]any{"playbookRepo": "sub", "playbookRoot": true, "folders": folders}, filepath.Join(repos, "sub", "envs", "prod")},
+		{map[string]any{"playbookRepo": "sub", "folders": map[string]any{"sub": "dev"}}, filepath.Join(repos, "sub", "dev")},
+		{map[string]any{"playbookRepo": "plain", "folders": folders}, filepath.Join(repos, "plain")},
+		{map[string]any{"playbookRepo": "plain", "folders": "bad"}, filepath.Join(repos, "plain")},
+	} {
+		if got, err := playbookDir(c.paths, "", false)(""); err != nil || got != c.want {
+			t.Errorf("%v: %s %v", c.paths, got, err)
+		}
+	}
+	for _, paths := range []map[string]any{
+		{"playbookRepo": "sub", "folders": map[string]any{"sub": "gone"}},
+		{"playbookRepo": "sub", "playbookRoot": true, "folders": map[string]any{"sub": "gone"}},
+		{"playbookRepo": "sub", "folders": map[string]any{"sub": "../x"}},
+	} {
+		if _, err := playbookDir(paths, "", false)(""); err == nil {
+			t.Errorf("%v: no error", paths)
+		}
+	}
+	roots, err = inventoryRoots(map[string]any{"inventoryRepos": []any{"sub", "plain"}, "folders": map[string]any{"sub": "dev"}})
+	if err != nil || len(roots) != 3 || roots[1].Dir != filepath.Join(repos, "sub", "dev") || roots[2].Dir != filepath.Join(repos, "plain") {
+		t.Errorf("roots in a folder %v %v", roots, err)
+	}
+	if _, err := inventoryRoots(map[string]any{"inventoryRepos": []any{"sub"}, "folders": map[string]any{"sub": "/abs"}}); err == nil {
+		t.Error("an inventory repository's folder that is not one")
 	}
 	if len(extravarsOf(map[string]any{"b": 2.0})) != 1 || len(extravarsOf(`{"a":1}`)) != 1 || len(extravarsOf("null")) != 0 || len(extravarsOf("bad")) != 0 || len(extravarsOf(nil)) != 0 || asList("x") != nil {
 		t.Error("readers")

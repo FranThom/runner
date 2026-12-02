@@ -48,6 +48,54 @@ func TestRepoFolder(t *testing.T) {
 	}
 }
 
+// TestNormalizeRepoPath checks the folder a repository reads as its root, as the controller
+// checks it: relative, each folder a plain name, its trailing slashes dropped.
+func TestNormalizeRepoPath(t *testing.T) {
+	for in, want := range map[string]string{"": "", "  ": "", "/": "", "dev": "dev", " envs/prod/ ": "envs/prod", "a.b/c_d-1": "a.b/c_d-1"} {
+		if got, err := NormalizeRepoPath(in); err != nil || got != want {
+			t.Errorf("%q: %q %v", in, got, err)
+		}
+	}
+	for in, why := range map[string]string{
+		"/etc":                   "no leading /",
+		strings.Repeat("a", 251): "longer than 250",
+		"a//b":                   "an empty folder",
+		"a/../b":                 "no . nor ..",
+		"./a":                    "no . nor ..",
+		"a/.git":                 "letters, digits",
+		"a b":                    "letters, digits",
+		"a/b..c":                 "letters, digits",
+	} {
+		if _, err := NormalizeRepoPath(in); err == nil || !strings.Contains(err.Error(), why) {
+			t.Errorf("%q: %v", in, err)
+		}
+	}
+}
+
+// TestContentFolder checks a repository's root: its checkout, or its folder in it ; a bad name, a
+// bad folder or one the checkout does not have refused.
+func TestContentFolder(t *testing.T) {
+	repos := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(repos, "r", "envs", "prod"), 0o700)
+	_ = os.WriteFile(filepath.Join(repos, "r", "file"), nil, 0o600)
+	if f, err := ContentFolder(repos, "r", ""); err != nil || f != filepath.Join(repos, "r") {
+		t.Errorf("the checkout %s %v", f, err)
+	}
+	if f, err := ContentFolder(repos, "r", "envs/prod/"); err != nil || f != filepath.Join(repos, "r", "envs", "prod") {
+		t.Errorf("its folder %s %v", f, err)
+	}
+	for _, c := range []struct{ name, sub, why string }{
+		{"../r", "", "Invalid repository name"},
+		{"r", "../x", "no . nor .."},
+		{"r", "dev", "reads its folder 'dev', which is not in its checkout"},
+		{"r", "file", "reads its folder 'file', which is not in its checkout"},
+	} {
+		if _, err := ContentFolder(repos, c.name, c.sub); err == nil || !strings.Contains(err.Error(), c.why) {
+			t.Errorf("%s %s: %v", c.name, c.sub, err)
+		}
+	}
+}
+
 // TestPlaybookFile checks the playbook's file: as named, else with .yml or .yaml when only that
 // one is there.
 func TestPlaybookFile(t *testing.T) {

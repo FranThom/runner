@@ -745,7 +745,12 @@ func (r *Runner) run(j *job, h jobstream.Header, paths, given map[string]any, tr
 		h.Playbook = "playbook"
 	}
 	if len(h.Inventories) == 0 {
-		for i, inv := range inventoryRoots(paths) {
+		roots, err := inventoryRoots(paths)
+		if err != nil {
+			fail("[ERROR]: " + err.Error())
+			return
+		}
+		for i, inv := range roots {
 			name := fmt.Sprintf("inventory-%d", i)
 			folders[name] = inv.Dir
 			h.Inventories = append(h.Inventories, jobstream.Inventory{Repository: inv.Repository, Folder: name})
@@ -913,14 +918,37 @@ func asList(v any) []any {
 	return l
 }
 
-// playbookDir resolves a job's playbook folder, as the controller's own Runner does: the
-// playbooks the controller sent when it sent them ; else, with local files, its repository's root
-// (playbookRoot), its repository's playbooks folder when it has one, the repository, or
-// ANSIBLE_PATH ; the sub folder under it.
+// repoRoot is a repository's root on this Runner (its own checkout under REPO_PATH): the folder
+// of it the controller reads as its root (the run message's paths.folders), its whole checkout
+// without one.
 //
 // Args:
 //
-//	paths: the run message's paths ({ playbookRepo, inventoryRepos, playbookRoot }).
+//	paths: the run message's paths.
+//	name: the repository.
+//
+// Returns:
+//
+//	The folder.
+//
+// Errors:
+//
+//	When the name or its folder is not valid, or the folder is not in its checkout.
+func repoRoot(paths map[string]any, name string) (string, error) {
+	folders, _ := paths["folders"].(map[string]any)
+	sub, _ := folders[name].(string)
+	return ansible.ContentFolder(settings.RepoPath(), name, sub)
+}
+
+// playbookDir resolves a job's playbook folder, as the controller's own Runner does: the
+// playbooks the controller sent when it sent them ; else, with local files, its repository's root
+// (playbookRoot), its repository's playbooks folder when it has one, the repository, or
+// ANSIBLE_PATH ; the sub folder under it. A repository's root is the folder of it the controller
+// reads as its root, when it names one.
+//
+// Args:
+//
+//	paths: the run message's paths ({ playbookRepo, inventoryRepos, folders, playbookRoot }).
 //	sent: the folder of the playbooks the controller sent, empty when it sent none.
 //	transferred: tells the job's files were sent (its repository is then not on this Runner).
 //
@@ -932,13 +960,15 @@ func playbookDir(paths map[string]any, sent string, transferred bool) func(strin
 		repo, _ := paths["playbookRepo"].(string)
 		root := sent
 		if b, _ := paths["playbookRoot"].(bool); b && root == "" {
-			folder, err := ansible.RepoFolder(settings.RepoPath(), repo)
-			if transferred || err != nil || !exists(folder) {
+			checkout, err := ansible.RepoFolder(settings.RepoPath(), repo)
+			if transferred || err != nil || !exists(checkout) {
 				return "", fmt.Errorf("playbookRepository '%s' is not a repository used for playbooks", repo)
 			}
-			root = folder
+			if root, err = repoRoot(paths, repo); err != nil {
+				return "", err
+			}
 		} else if root == "" && repo != "" {
-			folder, err := ansible.RepoFolder(settings.RepoPath(), repo)
+			folder, err := repoRoot(paths, repo)
 			if err != nil {
 				return "", err
 			}
@@ -971,7 +1001,8 @@ func exists(p string) bool {
 }
 
 // inventoryRoots are the folders a job's inventories are in: the local inventories folder, then
-// each repository its paths name for inventories.
+// each repository its paths name for inventories, from the folder of it the controller reads as
+// its root.
 //
 // Args:
 //
@@ -980,14 +1011,22 @@ func exists(p string) bool {
 // Returns:
 //
 //	The folders.
-func inventoryRoots(paths map[string]any) []ansible.Root {
+//
+// Errors:
+//
+//	When a repository's folder is not valid, or not in its checkout.
+func inventoryRoots(paths map[string]any) ([]ansible.Root, error) {
 	roots := []ansible.Root{{Dir: settings.InventoryPath()}}
 	for _, v := range asList(paths["inventoryRepos"]) {
 		if name, ok := v.(string); ok && ansible.ValidRepoName(name) {
-			roots = append(roots, ansible.Root{Repository: name, Dir: filepath.Join(settings.RepoPath(), name)})
+			dir, err := repoRoot(paths, name)
+			if err != nil {
+				return nil, err
+			}
+			roots = append(roots, ansible.Root{Repository: name, Dir: dir})
 		}
 	}
-	return roots
+	return roots, nil
 }
 
 // onCancel stops a job: its playbook's process group signalled at once ; a job not handed over
