@@ -1,7 +1,8 @@
 package ansible
 
-// This file runs the playbook: its files written, ansible-playbook started, its output, events
-// and log sent as they come, an abort stopping it, and its end said.
+// This file runs the playbook: its files written, ansible-playbook started, its output, events,
+// checkpoints and log sent as they come, a pause holding it before its next task, an abort
+// stopping it, and its end said.
 
 import (
 	"encoding/json"
@@ -96,6 +97,15 @@ type IO interface {
 	// AbortRequested tells whether the job was cancelled ; ResetAbort clears it.
 	AbortRequested() bool
 	ResetAbort()
+	// PauseFile names the file whose presence holds the playbook before its next task, once it
+	// starts ; empty once it ended. A pause wanted then makes it at once.
+	PauseFile(file string)
+	// Paused says the playbook holds before its next task: after the task it paused after, next
+	// the one it waits to start ; Resumed says it goes on.
+	Paused(after, next string)
+	Resumed()
+	// Checkpoints sends a batch of the playbook's checkpoints.
+	Checkpoints([]map[string]any)
 }
 
 // Job is a job to run.
@@ -112,6 +122,10 @@ type Job struct {
 	PlaybookDir func(sub string) (string, error)
 	// InventoryRoots are the folders its inventories are in.
 	InventoryRoots []Root
+	// Checkpoints tells its playbook records checkpoints (the job has a key to seal them with).
+	Checkpoints bool
+	// Resume is what it restores when it starts again from its checkpoints ; nil for a first run.
+	Resume *Resume
 }
 
 // ─── the run ──────────────────────────────────────────────────────────────────
@@ -278,11 +292,17 @@ func Run(job Job, sec Secrets, io IO) {
 	}
 	extravarsJSON, _ := json.Marshal(merged)
 	hiddenJSON, _ := json.Marshal(MarkUnsafe(hidden))
+	// started again from its checkpoints: at its first unfinished task, without its failed hosts
+	args := Args(extravars, files)
+	if job.Checkpoints && job.Resume != nil {
+		args = ResumeArgs(args, job.Resume)
+		resumeNotice(job.ID, job.Resume)
+	}
 	logger.Notice("Running from directory: %s", directory)
 	logger.Notice("Running playbook: %s", text(extravars["__playbook__"]))
 	execute(job, io, run{
 		directory: directory,
-		args:      Args(extravars, files),
+		args:      args,
 		stdin:     vaultPassword,
 		files:     files,
 		keep:      truthy(extravars["__keepExtravars__"]),
@@ -433,6 +453,19 @@ func execute(job Job, io IO, r run, counter int64) {
 	defer os.RemoveAll(eventsDir)
 	eventsFile := filepath.Join(eventsDir, "events.jsonl")
 	_ = writePrivate(eventsFile, nil)
+	// the pause file, in the same private folder (made only while the job is paused) ; and a
+	// playbook that records checkpoints: their file, and what a resume restores
+	pauseFile := filepath.Join(eventsDir, "pause")
+	checkpointFile, resumeFile := "", ""
+	if job.Checkpoints {
+		checkpointFile = filepath.Join(eventsDir, "checkpoints.jsonl")
+		_ = writePrivate(checkpointFile, nil)
+		if job.Resume != nil {
+			resumeFile = filepath.Join(eventsDir, "resume.json")
+			restored, _ := json.Marshal(map[string]any{"facts": orEmpty(job.Resume.Facts), "vars": orEmpty(job.Resume.Vars)})
+			_ = writePrivate(resumeFile, restored)
+		}
+	}
 	artifactsDir, err := privateDir("af_artifacts", job.ID)
 	if err != nil {
 		fail(err)
@@ -444,6 +477,10 @@ func execute(job Job, io IO, r run, counter int64) {
 	// step 2 : ansible-playbook, in a process group of its own, its streams read
 	env := PlaybookEnv(os.Environ())
 	CallbackEnv(env, PluginsDir, r.directory, artifactsFile, eventsFile, settings.MaskRegex())
+	env["AF_PAUSE_FILE"] = pauseFile
+	if checkpointFile != "" {
+		CheckpointEnv(env, CachePluginsDir, checkpointFile, resumeFile)
+	}
 	for k, v := range r.env {
 		env[k] = v
 	}
@@ -477,7 +514,14 @@ func execute(job Job, io IO, r run, counter int64) {
 	pid := cmd.Process.Pid
 	logger.Info("[Job %d] Process started with PID: %d on host: %s", job.ID, pid, settings.NodeID())
 	io.Started(pid)
-	tail := events.Start(eventsFile, "", io.Events)
+	// a pause wanted before it started holds it before its first task ; none once it ended
+	io.PauseFile(pauseFile)
+	defer io.PauseFile("")
+	tail := events.Start(eventsFile, "", func(batch []map[string]any) { EventsAndPauses(io, batch) })
+	var checkpoints *events.Tail
+	if checkpointFile != "" {
+		checkpoints = events.Start(checkpointFile, "", io.Checkpoints)
+	}
 	var readers sync.WaitGroup
 	for stream, pipe := range map[string]*os.File{"stdout": outR, "stderr": errR} {
 		readers.Add(1)
@@ -541,6 +585,9 @@ func execute(job Job, io IO, r run, counter int64) {
 	outR.Close()
 	errR.Close()
 	batcher.Flush()
+	if checkpoints != nil {
+		checkpoints.Stop()
+	}
 	tail.Stop()
 	removeFiles()
 	artifacts := TakeArtifacts(artifactsFile)
@@ -552,6 +599,22 @@ func execute(job Job, io IO, r run, counter int64) {
 	log.sync(true)
 	io.Exited()
 	finish(io, state, batcher, artifacts)
+}
+
+// orEmpty is a map, an empty one for none (an empty object in JSON).
+//
+// Args:
+//
+//	m: the map.
+//
+// Returns:
+//
+//	The map.
+func orEmpty(m map[string]any) map[string]any {
+	if m == nil {
+		return map[string]any{}
+	}
+	return m
 }
 
 // orNone says a folder, "(none)" when it is empty.

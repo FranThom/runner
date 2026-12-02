@@ -43,6 +43,7 @@ Commands:
   run      meet the controller and run the jobs it hands over (default)
   health   exit 0 when its probes answer: the image's HEALTHCHECK
   job      run the job its stdin carries, inside the job's container (the Runner starts it)
+  control  hand a running job a pause or a resume, inside its container (the Runner runs it)
   version  print its version
 
 Its settings are environment variables: RTE_MODE, RTE_TOKEN, RTE_JOIN_TOKEN, RTE_NAME, RTE_URL,
@@ -95,6 +96,8 @@ func command(args []string) int {
 		return health()
 	case "job":
 		return agent.Main()
+	case "control":
+		return agent.Control(flags.Args()[1:], os.Stdout)
 	case "version":
 		fmt.Println(version.App)
 		return 0

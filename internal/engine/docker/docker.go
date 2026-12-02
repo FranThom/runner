@@ -2,7 +2,9 @@
 // speaks) on their unix socket, without their SDK. A job's container is created from RTE_IMAGE
 // (pulled when the host does not have it), the Runner's own binary copied into it as its
 // entrypoint, its stdin attached before it starts so the whole job goes in, and labelled with its
-// job and its Runner.
+// job and its Runner. A pause or a resume is handed to its job later by an exec of that binary's
+// control command: Podman closes a container's stdin once its first attach ends, whatever
+// StdinOnce says, so nothing more can be written there.
 package docker
 
 import (
@@ -334,6 +336,38 @@ func (e *Engine) begin(ctx context.Context, id string, agent io.Reader, stdin io
 	}
 	// its stdin closed: the job read whole
 	return conn.(*net.UnixConn).CloseWrite()
+}
+
+// Send hands a running container's job a control line (a pause, a resume): the Runner's binary's
+// control command, run in the container by an exec, writes it on the job's control pipe. What
+// the command said is the error when it fails.
+func (e *Engine) Send(ctx context.Context, id string, data []byte) error {
+	var created struct {
+		ID string `json:"Id"`
+	}
+	err := e.callJSON(ctx, http.MethodPost, "/containers/"+id+"/exec", map[string]any{
+		"Cmd": []string{AgentPath, "control", strings.TrimSpace(string(data))}, "AttachStdout": true, "AttachStderr": true,
+	}, &created)
+	if err != nil {
+		return err
+	}
+	// its output, read to its end: the command has ended then
+	res, err := e.call(ctx, http.MethodPost, "/exec/"+created.ID+"/start", strings.NewReader(`{"Detach":false,"Tty":false}`), "application/json")
+	if err != nil {
+		return err
+	}
+	said, _ := io.ReadAll(&demux{body: res.Body})
+	res.Body.Close()
+	var info struct {
+		ExitCode int
+	}
+	if err := e.callJSON(ctx, http.MethodGet, "/exec/"+created.ID+"/json", nil, &info); err != nil {
+		return err
+	}
+	if info.ExitCode != 0 {
+		return fmt.Errorf("its control command ended with status %d: %s", info.ExitCode, strings.TrimSpace(string(said)))
+	}
+	return nil
 }
 
 // attach attaches a container's stdin: the HTTP connection the host takes over as its stream.

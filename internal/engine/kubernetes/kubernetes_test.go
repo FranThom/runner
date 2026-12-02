@@ -277,7 +277,7 @@ func TestStart(t *testing.T) {
 		raw, _ := json.Marshal(p.spec)
 		for _, want := range []string{`"restartPolicy":"Never"`, `"terminationGracePeriodSeconds":60`, `"automountServiceAccountToken":false`,
 			`"imagePullSecrets":[{"name":"regcred"}]`, `"command":["cp","/usr/local/bin/ansibleforms-rte-runner","/.ansibleforms/ansibleforms-rte-runner"]`,
-			`"image":"my/runner:1"`, `"image":"rte:1"`, `"command":["/.ansibleforms/ansibleforms-rte-runner","job"]`, `"stdin":true`, `"stdinOnce":true`,
+			`"image":"my/runner:1"`, `"image":"rte:1"`, `"command":["/.ansibleforms/ansibleforms-rte-runner","job"]`, `"stdin":true`, `"stdinOnce":false`,
 			`{"name":"AF_JOB_LOGS","value":"off"}`, `"runAsNonRoot":true`, `"runAsUser":1000`, `"seccompProfile":{"type":"RuntimeDefault"}`,
 			`"allowPrivilegeEscalation":false`, `"capabilities":{"drop":["ALL"]}`, `{"name":"LOG_LEVEL","value":"debug"}`, `{"name":"ODD","value":""}`, `"readOnly":true`,
 			`"volumes":[{"emptyDir":{},"name":"agent"}]`} {
@@ -293,6 +293,18 @@ func TestStart(t *testing.T) {
 		}
 		if p.labels[LabelJob] != "7" || p.labels[LabelRunner] != "rte-test-8000" {
 			t.Errorf("labels %v", p.labels)
+		}
+		a.mu.Unlock()
+		// a control after the job, through an attach of its own
+		if err := e.Send(context.Background(), name, []byte("pause\n")); err != nil {
+			t.Fatal(err)
+		}
+		if protocol == "v4.channel.k8s.io" {
+			time.Sleep(50 * time.Millisecond)
+		}
+		a.mu.Lock()
+		if !strings.HasSuffix(string(p.stdin), job+"pause\n") {
+			t.Errorf("%s: no control after the job: %q", protocol, string(p.stdin)[len(p.stdin)-20:])
 		}
 		a.mu.Unlock()
 	}

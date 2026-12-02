@@ -23,6 +23,7 @@ The controller decides what runs and where; the Runner runs it, each job apart, 
 - **Docker, Podman or Kubernetes:** through their API, a pod per job on Kubernetes
 - **Runs ansible-core:** every playbook, with its inventory, credentials, limit and extra vars
 - **Live output:** every line reaches the controller's job as it runs, its secrets masked
+- **Pause and resume:** a playbook holds before its next task, or starts again from its checkpoints
 - **Survives a restart:** a restarted Runner finds its jobs' containers and reads on where it stopped
 - **Survives a drop:** what the controller did not store yet is sent again after a reconnect
 - **One small binary:** no Node.js, no Python: the jobs' image brings ansible-core
@@ -31,7 +32,7 @@ The controller decides what runs and where; the Runner runs it, each job apart, 
 
 The controller hands each job to a Runner, its files and credentials sealed for it, and the Runner runs it in a container of its own.
 It writes the job on the container's stdin and reads its output from the container's logs: nothing is shared on the network or a disk,
-and aborting a job just stops its container.
+and aborting a job just stops its container. A pause or a resume reaches the job on its stdin on Kubernetes, and through an exec of the Runner's control command on Docker and Podman.
 
 A Runner joins its controller in one of two modes (`RTE_MODE`):
 

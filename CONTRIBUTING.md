@@ -19,15 +19,15 @@ The Runner is one small Go program; each package under `internal/` holds one par
 
 | Path | Holds |
 |---|---|
-| `main.go` | the start: its settings, its engine, its probes, its dial; the `job`, `health` and `version` commands |
+| `main.go` | the start: its settings, its engine, its probes, its dial; the `job`, `control`, `health` and `version` commands |
 | `internal/runner/` | the Runner's peer: the jobs the controller hands over, each one's container followed, its items |
 | `internal/engine/` | the engines of the jobs' containers: `docker` (Docker and Podman) and `kubernetes` |
-| `internal/jobstream/` | what goes between the Runner and a job's container: the job on stdin, numbered lines out |
+| `internal/jobstream/` | what goes between the Runner and a job's container: the job and its pauses on stdin, numbered lines out |
 | `internal/agent/` | the `job` command, inside a job's container: reads the job, runs it, writes its lines |
 | `internal/ansible/` | a playbook's run, as the controller's own Runner runs it: its arguments, environment, end |
 | `internal/files/` | the cache of the playbooks and inventories the controller sends |
 | `internal/mask/`, `internal/output/`, `internal/events/` | a job's secrets masked, its output batched, its events read |
-| `internal/plugins/` | the callback plugins every run loads |
+| `internal/plugins/` | the callback and cache plugins every run loads |
 | `internal/sshkey/` | a credential's SSH key, with its passphrase, for a run |
 | `internal/settings/` | its environment variables |
 | `internal/socket/` | the controller's socket, as the controller speaks it: protocol, session, spool, dial, listen |

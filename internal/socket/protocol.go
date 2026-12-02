@@ -10,19 +10,22 @@
 //	text frames, { t: <type>, ... }.
 //
 //	RTE -> controller
-//	  hello    who it is: id, version, contract, capacity, ansible, the jobs it runs and the
-//	           ones it still has items for, its settings
+//	  hello    who it is: id, version, contract, capacity, ansible, the jobs it runs, the
+//	           ones it still has items for and the ones it holds paused, its settings
 //	  health   every 20 s, and after a settings message: the jobs it runs, its free slots
 //	  claimed  it took a job ; refused : it did not (busy, ...)
-//	  item     one numbered item of a job: output, events, log, started, exited, end,
-//	           abandon ; kept on its disk until the controller acks it, resent after a reconnect
+//	  item     one numbered item of a job: output, events, log, started, exited, paused,
+//	           resumed, checkpoints, end, abandon ; kept on its disk until the controller acks
+//	           it, resent after a reconnect
 //	  fetch    the files of a job, by their hash
 //
 //	controller -> RTE
 //	  welcome  the hello accepted
 //	  settings what the controller's Runner page sets over the Runner's environment
-//	  run      a job: its secrets sealed for it, its paths or its files' hashes
+//	  run      a job: its secrets sealed for it, its paths or its files' hashes ; a playbook's
+//	           checkpoints too when it starts again from them (resume)
 //	  cancel   stop a job
+//	  pause    hold a job before its next task, or let it go on (paused: true / false, by)
 //	  ack      the items of a job stored, up to a number
 //	  file     a part of the files fetched
 package socket

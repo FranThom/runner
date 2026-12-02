@@ -36,6 +36,12 @@ type fakeIO struct {
 	ended bool
 	// abortAfterStart sets abort once the playbook started.
 	abortAfterStart bool
+	// pauseFiles are the pause files named, paused and resumed what was said, checkpoints the
+	// checkpoints sent
+	pauseFiles  []string
+	paused      []string
+	resumed     int
+	checkpoints []map[string]any
 }
 
 func (f *fakeIO) Output(r output.Record) { f.mu.Lock(); f.out = append(f.out, r); f.mu.Unlock() }
@@ -62,6 +68,22 @@ func (f *fakeIO) End(order int64, stream, status, message string, artifacts map[
 }
 func (f *fakeIO) AbortRequested() bool { f.mu.Lock(); defer f.mu.Unlock(); return f.abort }
 func (f *fakeIO) ResetAbort()          { f.mu.Lock(); f.abort = false; f.resets++; f.mu.Unlock() }
+func (f *fakeIO) PauseFile(file string) {
+	f.mu.Lock()
+	f.pauseFiles = append(f.pauseFiles, file)
+	f.mu.Unlock()
+}
+func (f *fakeIO) Paused(after, next string) {
+	f.mu.Lock()
+	f.paused = append(f.paused, after+">"+next)
+	f.mu.Unlock()
+}
+func (f *fakeIO) Resumed() { f.mu.Lock(); f.resumed++; f.mu.Unlock() }
+func (f *fakeIO) Checkpoints(c []map[string]any) {
+	f.mu.Lock()
+	f.checkpoints = append(f.checkpoints, c...)
+	f.mu.Unlock()
+}
 
 // output joins the output records.
 func (f *fakeIO) text() string {
@@ -102,6 +124,16 @@ kill) kill -KILL $$ ;;
 behind) (sleep 3; echo late) & echo "left one behind" ;;
 badstatus) mkdir -p .joblogs; echo "a: [x" > ".joblogs/job_status_$JOB.yml" ;;
 agent) echo "agent: $SSH_AUTH_SOCK" ;;
+checkpoints)
+  echo "args: $*"
+  echo "pause: $AF_PAUSE_FILE cache: $ANSIBLE_CACHE_PLUGIN $ANSIBLE_CACHE_PLUGINS"
+  echo "resume: $(cat "$AF_RESUME_FILE" 2>/dev/null)"
+  echo '{"type":"task"}' >> "$AF_EVENTS_FILE"
+  echo '{"type":"paused","data":{"after":"t1","next":"t2","by":"admin"}}' >> "$AF_EVENTS_FILE"
+  echo '{"type":"resumed","data":{"by":"bob"}}' >> "$AF_EVENTS_FILE"
+  echo '{"type":"progress","value":{"next":"t2"}}' >> "$AF_CHECKPOINT_FILE"
+  sleep 0.1
+  ;;
 esac
 `
 
@@ -392,5 +424,48 @@ func TestRunPrivateFolders(t *testing.T) {
 	}
 	if credentialError(nil) == "" || credentialError(&Credential{Error: "e"}) != "e" || limitContent(nil) != "" {
 		t.Error("helpers")
+	}
+}
+
+// TestRunCheckpoints checks a playbook that records checkpoints and starts again from them: its
+// arguments from its first unfinished task, its fact cache and its files in its environment, what
+// it restores written, its pause file named while it runs ; its pause and resume said as items,
+// out of its events, and its checkpoints sent.
+func TestRunCheckpoints(t *testing.T) {
+	dir := setup(t, "checkpoints")
+	t.Setenv("ANSIBLE_CACHE_PLUGINS", "")
+	was := CachePluginsDir
+	CachePluginsDir = "/cache"
+	defer func() { CachePluginsDir = was }()
+	io := &fakeIO{}
+	j := job(dir, map[string]any{"__playbook__": "site.yml"})
+	j.Checkpoints = true
+	j.Resume = &Resume{StartAt: "t2", Failed: []string{"web2"}, Vars: map[string]any{"web1": map[string]any{"a": 1.0}}}
+	Run(j, Secrets{}, io)
+	out := io.text()
+	for _, want := range []string{
+		"args: -e @extravars_42.json -e @he_extravars_42.json --limit all,!web2 --start-at-task t2 site.yml",
+		"cache: af_facts /cache:~/.ansible/plugins/cache:/usr/share/ansible/plugins/cache",
+		`resume: {"facts":{},"vars":{"web1":{"a":1}}}`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("no %q in\n%s", want, out)
+		}
+	}
+	if len(io.pauseFiles) != 2 || !strings.HasSuffix(io.pauseFiles[0], "/pause") || !strings.Contains(out, "pause: "+io.pauseFiles[0]) || io.pauseFiles[1] != "" {
+		t.Errorf("pause files %v", io.pauseFiles)
+	}
+	if len(io.paused) != 1 || io.paused[0] != "t1>t2" || io.resumed != 1 {
+		t.Errorf("paused %v resumed %d", io.paused, io.resumed)
+	}
+	for _, batch := range io.events {
+		for _, e := range batch {
+			if e["type"] == "paused" || e["type"] == "resumed" {
+				t.Errorf("a pause left in the events: %v", e)
+			}
+		}
+	}
+	if len(io.checkpoints) != 1 || io.checkpoints[0]["type"] != "progress" {
+		t.Errorf("checkpoints %v", io.checkpoints)
 	}
 }

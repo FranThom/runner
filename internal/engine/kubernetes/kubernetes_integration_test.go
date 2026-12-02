@@ -13,6 +13,7 @@ import (
 
 	"github.com/ansibleforms/runner/internal/engine"
 	"github.com/ansibleforms/runner/internal/jobstream"
+	"github.com/ansibleforms/runner/internal/socket"
 )
 
 // realEngine is an engine on the real cluster, as the Runner's service account (AF_K8S_API,
@@ -179,5 +180,89 @@ func TestRealMounts(t *testing.T) {
 `), 0o644)
 	if status, out := runReal(t, e, 3, dir, map[string]any{}, false); status != "success" || !strings.Contains(out, "read: hello from the claim") {
 		t.Errorf("a job with the runner's volumes: %s\n%s", status, out)
+	}
+}
+
+// TestRealPause pauses a real playbook in a real pod and resumes it, as the Runner does on a pause
+// message: the pause written on the pod's stdin after its job through an attach of its own, the
+// playbook held before its next task (a paused item, "Paused by" in its output), then let go on
+// by a resume ("Resumed by"), its later tasks run and its end a success. Its checkpoints come
+// sealed with the job's key, and open with the Runner's token.
+func TestRealPause(t *testing.T) {
+	e := realEngine(t, "")
+	dir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(dir, "site.yml"), []byte(`- hosts: localhost
+  gather_facts: false
+  tasks:
+    - name: one
+      ansible.builtin.set_fact:
+        kept: "from task one"
+    - name: two
+      ansible.builtin.debug:
+        msg: "task two sees {{ kept }}"
+`), 0o644)
+	const id, token = 5, "token-0123456789abcdef"
+	key, _ := socket.JobKey(token, id)
+	var in bytes.Buffer
+	h := jobstream.Header{ID: id, Playbook: "playbook", Key: key, Extravars: map[string]any{"__playbook__": "site.yml"}}
+	if err := jobstream.WriteJob(&in, h, map[string]string{"playbook": dir}); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	name, err := e.Start(ctx, engine.Spec{JobID: id, Image: os.Getenv("RTE_IMAGE")}, &in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Remove(context.Background(), name)
+	// paused at once: held before its first task
+	if err := e.Send(ctx, name, jobstream.ControlLine(true, "admin")); err != nil {
+		t.Fatal(err)
+	}
+	var out strings.Builder
+	var kinds []string
+	status, opened, resumed := "", 0, false
+	rd := &jobstream.Reader{}
+	// the logs read again until the job's end, as the Runner reads them
+	for status == "" && ctx.Err() == nil {
+		if logs, err := e.Logs(ctx, name); err == nil {
+			_ = rd.Read(logs, func(item map[string]any) {
+				kind, _ := item["kind"].(string)
+				switch kind {
+				case "output":
+					out.WriteString(item["record"].(map[string]any)["output"].(string))
+				case "paused":
+					// held: let go on a moment later
+					if !resumed {
+						resumed = true
+						go func() { time.Sleep(2 * time.Second); _ = e.Send(ctx, name, jobstream.ControlLine(false, "bob")) }()
+					}
+				case "checkpoints":
+					var entries []map[string]any
+					sealed, _ := item["sealed"].(map[string]any)
+					if err := socket.OpenJobSecrets(sealed, token, id, &entries); err != nil {
+						t.Errorf("checkpoints: %v", err)
+					}
+					opened += len(entries)
+				case "end":
+					status, _ = item["status"].(string)
+					out.WriteString(item["message"].(string))
+				}
+				if kind != "output" && kind != "events" && kind != "checkpoints" {
+					kinds = append(kinds, kind)
+				}
+			})
+			logs.Close()
+		}
+		if status == "" {
+			time.Sleep(time.Second)
+		}
+	}
+	text := out.String()
+	if status != "success" || !strings.Contains(text, "Paused by admin") || !strings.Contains(text, "Resumed by bob") || !strings.Contains(text, "task two sees from task one") {
+		t.Errorf("a job paused and resumed: %s\n%s", status, text)
+	}
+	if strings.Join(kinds, ",") != "started,paused,resumed,exited,end" || opened == 0 {
+		t.Errorf("items %v, %d checkpoints", kinds, opened)
 	}
 }

@@ -7,7 +7,7 @@ import (
 	"testing"
 )
 
-// TestWrite checks both plugins are written, as they are shipped.
+// TestWrite checks the callback plugins and the cache plugin are written, as they are shipped.
 func TestWrite(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "callback_plugins")
 	if err := Write(dir); err != nil {
@@ -18,6 +18,13 @@ func TestWrite(t *testing.T) {
 		if err != nil || !strings.Contains(string(data), "CallbackBase") {
 			t.Errorf("%s: %v", name, err)
 		}
+	}
+	cache := filepath.Join(t.TempDir(), "cache_plugins")
+	if err := WriteCache(cache); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(filepath.Join(cache, "af_facts.py")); err != nil || !strings.Contains(string(data), "BaseCacheModule") {
+		t.Errorf("af_facts.py: %v", err)
 	}
 }
 

@@ -8,6 +8,7 @@ The changes made to the Runner between two releases wait under Unreleased and go
 ### Added
 
 - **A repository's folder:** a repository's own checkout is read from the folder the controller names as its root
+- **Pause and resume:** a playbook job pauses before its next task, and resumes there or from its checkpoints
 
 ## 7.9.0
 

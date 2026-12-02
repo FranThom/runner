@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -165,5 +166,29 @@ func TestLines(t *testing.T) {
 	}
 	if err := rd.Read(strings.NewReader(strings.Repeat("x", 70*1024*1024)), func(map[string]any) {}); err == nil {
 		t.Error("a line too long breaks the stream")
+	}
+}
+
+// TestControlsAfterTheJob checks the controls that come on the stdin after the job: read once the
+// job's tar ended, without waiting for the stdin's end, a line that is not one skipped ; the key
+// and the resume of the header kept.
+func TestControlsAfterTheJob(t *testing.T) {
+	pr, pw := io.Pipe()
+	go func() {
+		_ = WriteJob(pw, Header{ID: 8, Key: []byte{1, 2}, Resume: json.RawMessage(`{"startAt":"t2"}`)}, map[string]string{})
+		_, _ = pw.Write(ControlLine(true, "admin"))
+		_, _ = pw.Write([]byte("not json\n{\"t\":\"other\"}\n"))
+		_, _ = pw.Write(ControlLine(false, "bob"))
+		pw.Close()
+	}()
+	br := NewReader(pr)
+	h, err := ReadJobFrom(br, t.TempDir())
+	if err != nil || h.ID != 8 || len(h.Key) != 2 || string(h.Resume) != `{"startAt":"t2"}` {
+		t.Fatalf("header %+v, %v", h, err)
+	}
+	var got []Control
+	ReadControls(br, func(c Control) { got = append(got, c) })
+	if len(got) != 2 || !got[0].Paused || got[0].By != "admin" || got[1].Paused || got[1].By != "bob" {
+		t.Errorf("controls %+v", got)
 	}
 }

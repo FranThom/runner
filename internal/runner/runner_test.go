@@ -485,6 +485,9 @@ type fakeEngine struct {
 	script     func(c *container, w *jobstream.Writer)
 	// specs are the containers asked for, in order
 	specs []engine.Spec
+	// sent is what was written on each container's stdin after its job ; sendErr fails it
+	sent    map[string][]string
+	sendErr error
 }
 
 // newEngine makes a fake engine.
@@ -525,6 +528,31 @@ func (e *fakeEngine) Start(_ context.Context, spec engine.Spec, stdin io.Reader)
 		e.mu.Unlock()
 	}()
 	return id, nil
+}
+
+func (e *fakeEngine) Send(_ context.Context, id string, data []byte) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.sent == nil {
+		e.sent = map[string][]string{}
+	}
+	e.sent[id] = append(e.sent[id], string(data))
+	return e.sendErr
+}
+
+// sentTo waits until a container got a number of controls, and gives them.
+func (e *fakeEngine) sentTo(t *testing.T, id string, n int) []string {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		e.mu.Lock()
+		got := append([]string(nil), e.sent[id]...)
+		e.mu.Unlock()
+		if len(got) >= n || time.Now().After(deadline) {
+			return got
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
 }
 
 func (e *fakeEngine) Logs(_ context.Context, id string) (io.ReadCloser, error) {
@@ -941,7 +969,7 @@ func TestCancel(t *testing.T) {
 	}
 	r.cancels[5000] = time.Now().Add(-time.Second)
 	r.mu.Lock()
-	r.start(&socket.Session{}, 5000, socket.Message{}, nil)
+	r.start(&socket.Session{}, 5000, socket.Message{}, nil, nil)
 	stale := r.jobs[5000].abort
 	r.mu.Unlock()
 	if stale {
@@ -1168,5 +1196,175 @@ func TestRegistryLogin(t *testing.T) {
 		if got := registryOf(image); got != want {
 			t.Errorf("%s: %s", image, got)
 		}
+	}
+}
+
+// ─── pause and resume ─────────────────────────────────────────────────────────
+
+// slowStart holds a container's start until it is released.
+type slowStart struct {
+	*fakeEngine
+	release chan struct{}
+}
+
+func (s *slowStart) Start(ctx context.Context, spec engine.Spec, stdin io.Reader) (string, error) {
+	<-s.release
+	return s.fakeEngine.Start(ctx, spec, stdin)
+}
+
+// TestPause checks a job's pause and resume as the controller sends them: a pause that came while
+// its container started written on it once it runs, a resume written after it, who asked each said
+// ; the job held paused said in the hello, kept on disk, and forgotten once it ended ; its key and
+// what a resume restores in its header.
+func TestPause(t *testing.T) {
+	env(t)
+	t.Setenv("RTE_FILES", "local")
+	t.Setenv("ANSIBLE_PATH", t.TempDir())
+	done := make(chan struct{})
+	eng := newEngine(func(c *container, w *jobstream.Writer) {
+		w.Write(map[string]any{"kind": "started", "pid": 9})
+		<-done
+		w.Write(map[string]any{"kind": "end", "status": "success"})
+	})
+	slow := &slowStart{fakeEngine: eng, release: make(chan struct{})}
+	r, c, conn, _ := connected(t)
+	r.SetEngine(slow)
+	send(t, conn, socket.Message{"t": "welcome"})
+	send(t, conn, socket.Message{"t": "run", "jobId": 71, "contract": socket.SocketContract, "sealed": sealed(t, 71, map[string]any{}),
+		"resume": sealed(t, 71, map[string]any{"startAt": "t2"})})
+	c.next(t, "claimed")
+	send(t, conn, socket.Message{"t": "pause", "jobId": 71, "paused": true, "by": "admin"})
+	for func() bool { r.mu.Lock(); defer r.mu.Unlock(); return !r.jobs[71].paused }() {
+		time.Sleep(2 * time.Millisecond)
+	}
+	close(slow.release)
+	if got := eng.sentTo(t, "c1", 1); len(got) != 1 || got[0] != string(jobstream.ControlLine(true, "admin")) {
+		t.Errorf("pause %q", got)
+	}
+	eng.mu.Lock()
+	h := eng.containers["c1"].header
+	eng.mu.Unlock()
+	key, _ := socket.JobKey("token-0123456789abcdef", 71)
+	if !bytes.Equal(h.Key, key) || string(h.Resume) != `{"startAt":"t2"}` {
+		t.Errorf("header key %x resume %s", h.Key, h.Resume)
+	}
+	if data, _ := os.ReadFile(pausesFile()); string(data) != `{"71":"admin"}` {
+		t.Errorf("kept %s", data)
+	}
+	r.mu.Lock()
+	sess := r.session
+	r.mu.Unlock()
+	r.Attach(sess)
+	if p := c.next(t, "hello")["paused"].([]any); len(p) != 1 || p[0] != 71.0 {
+		t.Errorf("hello paused %v", p)
+	}
+	send(t, conn, socket.Message{"t": "welcome"})
+	send(t, conn, socket.Message{"t": "pause", "jobId": 71, "paused": true, "by": "again"})
+	send(t, conn, socket.Message{"t": "pause", "jobId": 71, "paused": false, "by": "bob"})
+	if got := eng.sentTo(t, "c1", 2); len(got) != 2 || got[1] != string(jobstream.ControlLine(false, "bob")) {
+		t.Errorf("resume %q", got)
+	}
+	send(t, conn, socket.Message{"t": "pause", "jobId": 71, "paused": true, "by": strings.Repeat("x", 300)})
+	for func() bool { r.mu.Lock(); defer r.mu.Unlock(); return !r.jobs[71].paused }() {
+		time.Sleep(2 * time.Millisecond)
+	}
+	if r.jobs[71].by != strings.Repeat("x", 250) {
+		t.Errorf("by %d long", len(r.jobs[71].by))
+	}
+	close(done)
+	for func() bool { r.mu.Lock(); defer r.mu.Unlock(); return r.jobs[71].running }() {
+		time.Sleep(2 * time.Millisecond)
+	}
+	if data, _ := os.ReadFile(pausesFile()); string(data) != `{}` {
+		t.Errorf("kept once ended %s", data)
+	}
+}
+
+// TestPauseEdges checks the pauses left: a job it does not hold or no longer runs ; a pause that does not reach its container, pauses that
+// cannot be kept on disk, and what an earlier start kept that is no job's.
+func TestPauseEdges(t *testing.T) {
+	env(t)
+	r := New()
+	eng := newEngine(nil)
+	eng.sendErr = errors.New("its stdin is closed")
+	r.SetEngine(eng)
+	r.jobs[2] = &job{spool: socket.OpenSpool(os.Getenv("RTE_SPOOL_PATH"), 2), running: true, container: "k2", paused: true, by: "admin"}
+	r.jobs[3] = &job{spool: socket.OpenSpool(os.Getenv("RTE_SPOOL_PATH"), 3)}
+	r.mu.Lock()
+	r.onPause(socket.Message{"jobId": 3.0, "paused": true})
+	r.onPause(socket.Message{"jobId": 4.0, "paused": true})
+	r.onPause(socket.Message{"jobId": 2.0, "paused": false})
+	r.onPause(socket.Message{"jobId": 2.0, "paused": true})
+	paused, by := r.jobs[2].paused, r.jobs[2].by
+	r.mu.Unlock()
+	if r.jobs[3].paused || !paused || by != "" {
+		t.Errorf("paused %v by %q", paused, by)
+	}
+	if got := eng.sentTo(t, "k2", 2); len(got) != 2 {
+		t.Errorf("sent %q", got)
+	}
+	t.Setenv("RTE_SPOOL_PATH", filepath.Join(t.TempDir(), "missing"))
+	r.mu.Lock()
+	r.savePauses()
+	r.mu.Unlock()
+	if len(loadPauses()) != 0 {
+		t.Error("pauses where none were kept")
+	}
+	dir := t.TempDir()
+	t.Setenv("RTE_SPOOL_PATH", dir)
+	_ = os.WriteFile(pausesFile(), []byte(`{"x":"a","0":"b","5":"c"}`), 0o600)
+	if got := loadPauses(); len(got) != 1 || got[5] != "c" {
+		t.Errorf("loaded %v", got)
+	}
+}
+
+// TestResumeContainersPaused checks a restart with a job held paused: held again, said in its
+// hello, its pause written again on its container ; a pause kept for a job no longer there
+// forgotten.
+func TestResumeContainersPaused(t *testing.T) {
+	env(t)
+	dir := os.Getenv("RTE_SPOOL_PATH")
+	wasRetry := retryLogs
+	retryLogs = 5 * time.Millisecond
+	defer func() { retryLogs = wasRetry }()
+	socket.OpenSpool(dir, 81).Append(socket.Item{"kind": "started"})
+	_ = os.WriteFile(filepath.Join(dir, "pauses.json"), []byte(`{"81":"admin","82":"gone"}`), 0o600)
+	eng := newEngine(nil)
+	logs := &lockedBuffer{}
+	jobstream.NewWriter(logs).Write(map[string]any{"kind": "started"})
+	eng.containers["k81"] = &container{logs: logs, state: engine.State{Running: true}, stopped: make(chan struct{})}
+	eng.listed = []engine.Found{{ID: "k81", JobID: 81}}
+	r := New()
+	r.SetEngine(eng)
+	if err := r.ResumeSpools(); err != nil {
+		t.Fatal(err)
+	}
+	if got := eng.sentTo(t, "k81", 1); len(got) != 1 || got[0] != string(jobstream.ControlLine(true, "admin")) {
+		t.Errorf("sent %q", got)
+	}
+	r.mu.Lock()
+	ids := r.pausedJobs()
+	r.mu.Unlock()
+	if len(ids) != 1 || ids[0] != 81 {
+		t.Errorf("paused %v", ids)
+	}
+	if data, _ := os.ReadFile(pausesFile()); string(data) != `{"81":"admin"}` {
+		t.Errorf("kept %s", data)
+	}
+	eng.set(func() { eng.containers["k81"].state = engine.State{} })
+	for func() bool { r.mu.Lock(); defer r.mu.Unlock(); return r.jobs[81].running }() {
+		time.Sleep(2 * time.Millisecond)
+	}
+}
+
+// TestRunResumeRefused checks a resume that does not open for this Runner: the job refused.
+func TestRunResumeRefused(t *testing.T) {
+	env(t)
+	_, c, conn, _ := connected(t)
+	send(t, conn, socket.Message{"t": "welcome"})
+	send(t, conn, socket.Message{"t": "run", "jobId": 72, "contract": socket.SocketContract, "sealed": sealed(t, 72, map[string]any{}),
+		"resume": sealed(t, 73, map[string]any{"startAt": "t2"})})
+	if m := c.next(t, "refused"); !strings.Contains(m["error"].(string), "do not open") {
+		t.Errorf("refused %v", m)
 	}
 }

@@ -95,6 +95,13 @@ func TestJob(t *testing.T) {
 	}
 }
 
+// TestControl checks control hands a job its control line: without one it says so.
+func TestControl(t *testing.T) {
+	if code, out, _ := output(t, "control"); code != 1 || !strings.Contains(out, "one control line") {
+		t.Errorf("exit %d, printed %q", code, out)
+	}
+}
+
 // TestUsage checks --help and a command or flag it does not know.
 func TestUsage(t *testing.T) {
 	if code, _, errs := output(t, "--help"); code != 0 || !strings.Contains(errs, "health") {

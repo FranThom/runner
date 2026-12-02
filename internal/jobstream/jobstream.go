@@ -1,8 +1,10 @@
 // Package jobstream is what goes between the Runner and a job's container: the job in, on the
-// container's stdin, once ; its items out, on its stdout, one numbered JSON line each.
+// container's stdin, once, then its controls (a pause, a resume) as they come ; its items out, on
+// its stdout, one numbered JSON line each.
 //
 //	in   one JSON line: the job (Header), its secrets among it
 //	     then a tar of its folders: <folder>/<path> for each folder the job names
+//	     then a JSON line per control: {"t":"pause","paused":true,"by":"admin"}
 //	out  {"seq":1,"item":{"kind":"started",...}}
 //	     {"seq":2,"item":{"kind":"output","record":{...}}}
 //	     ... {"seq":n,"item":{"kind":"end",...}}
@@ -39,6 +41,12 @@ type Header struct {
 	Playbook string `json:"playbook"`
 	// Inventories are its inventories' folders: their repository, and their folder of the stream.
 	Inventories []Inventory `json:"inventories"`
+	// Key is the job's own key (socket.JobKey), which seals its checkpoints for the controller ;
+	// none when it records none.
+	Key []byte `json:"key,omitempty"`
+	// Resume is what a playbook that starts again from its checkpoints restores (the run
+	// message's resume, opened): { startAt, failed, facts, vars } ; none for a first run.
+	Resume json.RawMessage `json:"resume,omitempty"`
 }
 
 // Inventory is a folder of a job's inventories.
@@ -150,8 +158,38 @@ func addFolder(tw *tar.Writer, name, dir string) error {
 //
 //	When it cannot be read, or its tar holds an entry outside its folder or a link.
 func ReadJob(r io.Reader, into string) (Header, error) {
+	return ReadJobFrom(NewReader(r), into)
+}
+
+// NewReader is the buffered reader of a job's stdin: ReadJobFrom reads the job from it, and
+// ReadControls what comes after it.
+//
+// Args:
+//
+//	r: the stdin.
+//
+// Returns:
+//
+//	The reader.
+func NewReader(r io.Reader) *bufio.Reader { return bufio.NewReaderSize(r, 64*1024) }
+
+// ReadJobFrom reads a job as ReadJob does, from a buffered reader: it stops at the end of the
+// tar, what comes after it (the controls) left in the reader.
+//
+// Args:
+//
+//	br: where it comes from (NewReader).
+//	into: the folder its folders go in.
+//
+// Returns:
+//
+//	The job.
+//
+// Errors:
+//
+//	When it cannot be read, or its tar holds an entry outside its folder or a link.
+func ReadJobFrom(br *bufio.Reader, into string) (Header, error) {
 	var h Header
-	br := bufio.NewReaderSize(r, 64*1024)
 	line, err := readLine(br)
 	if err != nil {
 		return h, fmt.Errorf("the job's header cannot be read: %v", err)
@@ -242,6 +280,49 @@ func writeFile(target string, r io.Reader, mode os.FileMode) error {
 		err = cerr
 	}
 	return err
+}
+
+// ─── the controls in ──────────────────────────────────────────────────────────
+
+// Control is what the Runner asks of a running job after its start: hold its playbook before its
+// next task (Paused), or let it go on ; By is who asked.
+type Control struct {
+	T      string `json:"t"`
+	Paused bool   `json:"paused"`
+	By     string `json:"by"`
+}
+
+// ControlLine is a pause or a resume as it goes on a job's stdin.
+//
+// Args:
+//
+//	paused: true to hold the playbook, false to let it go on.
+//	by: who asked.
+//
+// Returns:
+//
+//	The line, its end included.
+func ControlLine(paused bool, by string) []byte {
+	line, _ := json.Marshal(Control{T: "pause", Paused: paused, By: by})
+	return append(line, '\n')
+}
+
+// ReadControls reads the controls that come on a job's stdin after the job, each handed on ; a
+// line that is not one skipped. It returns once the stdin ends.
+//
+// Args:
+//
+//	r: the rest of the stdin (ReadJobFrom's reader).
+//	each: what takes each control.
+func ReadControls(r io.Reader, each func(Control)) {
+	scan := bufio.NewScanner(r)
+	scan.Buffer(make([]byte, 4096), 64*1024)
+	for scan.Scan() {
+		var c Control
+		if json.Unmarshal(scan.Bytes(), &c) == nil && c.T == "pause" {
+			each(c)
+		}
+	}
 }
 
 // ─── the items out ────────────────────────────────────────────────────────────

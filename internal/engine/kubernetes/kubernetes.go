@@ -1,7 +1,8 @@
 // Package kubernetes is the engine of Kubernetes: its API, without client-go. A job's container
 // is a pod of its own in the Runner's namespace: an init container of the Runner's image copies
 // its binary into an emptyDir, and the job's container (RTE_IMAGE) runs it, its stdin attached
-// through the API once it runs. A stop lowers the pod's activeDeadlineSeconds, so the kubelet
+// through the API once it runs. Its stdin stays open after the job (stdinOnce false): a pause or a
+// resume is written on it later through an attach of its own. A stop lowers the pod's activeDeadlineSeconds, so the kubelet
 // sends a SIGTERM and keeps the pod and its logs until the Runner removes it.
 //
 // With RTE_JOB_MOUNTS, each job's pod also mounts the volumes of the Runner's own pod those paths
@@ -340,7 +341,7 @@ func (e *Engine) pod(spec engine.Spec, sh *shared) map[string]any {
 		}},
 		"containers": []map[string]any{{
 			"name": "job", "image": spec.Image, "command": []string{AgentPath, "job"}, "env": env,
-			"stdin": true, "stdinOnce": true, "tty": false,
+			"stdin": true, "stdinOnce": false, "tty": false,
 			"volumeMounts":    mounts,
 			"securityContext": containerSecurity,
 		}},
@@ -667,9 +668,15 @@ func (e *Engine) Start(ctx context.Context, spec engine.Spec, stdin io.Reader) (
 	return name, nil
 }
 
-// attach writes the job on a pod's stdin, through the API's attach websocket: each message its
-// channel first (0 for stdin) ; the stdin closed after it (a v5 close, else the socket's end,
-// which ends a stdinOnce stdin).
+// Send writes on a running pod's stdin through an attach of its own: the pod's stdin stays open
+// after it (stdinOnce false).
+func (e *Engine) Send(ctx context.Context, name string, data []byte) error {
+	return e.attach(ctx, name, bytes.NewReader(data))
+}
+
+// attach writes on a pod's stdin, through the API's attach websocket: each message its channel
+// first (0 for stdin) ; this attach's stdin closed after it (a v5 close, else the socket's end),
+// the pod's own left open (stdinOnce false).
 //
 // Args:
 //

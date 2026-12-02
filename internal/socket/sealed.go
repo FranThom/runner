@@ -74,11 +74,54 @@ func sealKey(token string, jobID int64) ([]byte, []byte, error) {
 //
 //	When there is no token, or the secrets are no JSON.
 func SealJobSecrets(secrets any, token string, jobID int64) (*Sealed, error) {
-	key, aad, err := sealKey(token, jobID)
+	key, err := JobKey(token, jobID)
 	if err != nil {
 		return nil, err
 	}
-	plain, err := json.Marshal(secrets)
+	return SealWithKey(secrets, key, jobID)
+}
+
+// JobKey is the key one job's bundles are sealed with: a job's container gets it, never the
+// Runner's token, so it seals the job's checkpoints for the controller as the controller's own
+// Runner seals them.
+//
+// Args:
+//
+//	token: the Runner's token.
+//	jobID: the job.
+//
+// Returns:
+//
+//	The AES-256 key.
+//
+// Errors:
+//
+//	When there is no token.
+func JobKey(token string, jobID int64) ([]byte, error) {
+	key, _, err := sealKey(token, jobID)
+	return key, err
+}
+
+// SealWithKey seals a value with a job's key (JobKey), in the bundle the controller opens.
+//
+// Args:
+//
+//	value: the value, any JSON value.
+//	key: the job's key.
+//	jobID: the job.
+//
+// Returns:
+//
+//	The sealed bundle.
+//
+// Errors:
+//
+//	When the key is not a key of AES-256, or the value is no JSON.
+func SealWithKey(value any, key []byte, jobID int64) (*Sealed, error) {
+	if len(key) != 32 {
+		return nil, errors.New("the job's key is not a key of AES-256")
+	}
+	plain, err := json.Marshal(value)
 	if err != nil {
 		return nil, err
 	}
@@ -87,7 +130,7 @@ func SealJobSecrets(secrets any, token string, jobID int64) (*Sealed, error) {
 	gcm, _ := cipher.NewGCM(block)
 	iv := make([]byte, gcm.NonceSize())
 	_, _ = rand.Read(iv)
-	out := gcm.Seal(nil, iv, plain, aad)
+	out := gcm.Seal(nil, iv, plain, []byte(fmt.Sprintf("job:%d", jobID)))
 	data, tag := out[:len(out)-gcm.Overhead()], out[len(out)-gcm.Overhead():]
 	enc := base64.StdEncoding.EncodeToString
 	return &Sealed{V: sealVersion, IV: enc(iv), Tag: enc(tag), Data: enc(data)}, nil

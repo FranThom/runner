@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,7 +16,9 @@ import (
 	"github.com/ansibleforms/runner/internal/ansible"
 	"github.com/ansibleforms/runner/internal/jobstream"
 	"github.com/ansibleforms/runner/internal/logger"
+	"github.com/ansibleforms/runner/internal/mask"
 	"github.com/ansibleforms/runner/internal/output"
+	"github.com/ansibleforms/runner/internal/socket"
 )
 
 // items reads an agent's lines.
@@ -248,4 +251,195 @@ func TestMainLogs(t *testing.T) {
 	if out, errs := run(); strings.Contains(out, "a log line") || errs != "" {
 		t.Errorf("off: out %q errs %q", out, errs)
 	}
+}
+
+// TestPauseResume checks a job's pauses and resumes as they come after it on its stdin: a pause
+// that came before the playbook started made with its pause file, who asked it in it ; a resume
+// removes it, who resumed beside it ; its checkpoints recorded with its key and restored from its
+// resume, their fact cache written ; the plugin's pause and resume said as items, its checkpoints
+// sealed for the controller.
+func TestPauseResume(t *testing.T) {
+	key, _ := socket.JobKey("token-0123456789abcdef", 14)
+	pr, pw := io.Pipe()
+	resume := make(chan struct{})
+	go func() {
+		_ = jobstream.WriteJob(pw, jobstream.Header{ID: 14, Playbook: "p", Key: key, Resume: json.RawMessage(`{"startAt":"t2","failed":["web2"]}`)}, nil)
+		_, _ = pw.Write(jobstream.ControlLine(true, "admin"))
+		<-resume
+		_, _ = pw.Write(jobstream.ControlLine(false, "bob"))
+		pw.Close()
+	}()
+	was := runPlaybook
+	defer func() { runPlaybook = was }()
+	file := filepath.Join(t.TempDir(), "pause")
+	runPlaybook = func(j ansible.Job, sec ansible.Secrets, jio ansible.IO) {
+		if !j.Checkpoints || j.Resume == nil || j.Resume.StartAt != "t2" || j.Resume.Failed[0] != "web2" {
+			t.Errorf("job %+v", j)
+		}
+		if _, err := os.Stat(filepath.Join(ansible.CachePluginsDir, "af_facts.py")); err != nil {
+			t.Error("the fact cache is written")
+		}
+		jio.PauseFile(file)
+		waitFor(t, func() bool { data, _ := os.ReadFile(file); return string(data) == `{"by":"admin"}` })
+		close(resume)
+		waitFor(t, func() bool { _, err := os.Stat(file); return os.IsNotExist(err) })
+		if data, _ := os.ReadFile(file + ".resumed"); string(data) != `{"by":"bob"}` {
+			t.Errorf("resumed %q", data)
+		}
+		jio.Paused("t1", "t2")
+		jio.Resumed()
+		jio.Checkpoints([]map[string]any{{"type": "progress", "value": map[string]any{"next": "t3"}}})
+		jio.PauseFile("")
+		jio.End(1, "stdout", "success", "", map[string]any{})
+	}
+	var out bytes.Buffer
+	if code := Run(pr, &out, make(chan os.Signal)); code != 0 {
+		t.Errorf("exit %d", code)
+	}
+	got := items(t, &out)
+	if len(got) != 4 || got[0]["kind"] != "paused" || got[0]["after"] != "t1" || got[0]["next"] != "t2" || got[1]["kind"] != "resumed" || got[2]["kind"] != "checkpoints" {
+		t.Fatalf("items %v", got)
+	}
+	var opened []map[string]any
+	if err := socket.OpenJobSecrets(got[2]["sealed"], "token-0123456789abcdef", 14, &opened); err != nil || opened[0]["type"] != "progress" {
+		t.Errorf("checkpoints %v, %v", opened, err)
+	}
+}
+
+// waitFor waits until a condition holds, 5 seconds at most.
+//
+// Args:
+//
+//	t: the test.
+//	ok: the condition.
+func waitFor(t *testing.T, ok func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !ok() {
+		if time.Now().After(deadline) {
+			t.Fatal("it did not happen in 5 seconds")
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+}
+
+// TestSetPaused checks a pause's edges: asked again (its file left as it is, who asked kept when
+// none is said), a resume of a job not paused, a pause file that cannot be written or was removed
+// already, checkpoints without a key.
+func TestSetPaused(t *testing.T) {
+	var out bytes.Buffer
+	l := &lines{w: jobstream.NewWriter(&out), mask: &mask.Job{}, id: 3}
+	l.setPaused(false, "x")
+	l.setPaused(true, "admin")
+	l.setPaused(true, "")
+	if !l.paused || l.by != "admin" {
+		t.Errorf("paused %v by %q", l.paused, l.by)
+	}
+	dir := t.TempDir()
+	l.PauseFile(filepath.Join(dir, "pause"))
+	if err := os.Remove(filepath.Join(dir, "pause")); err != nil {
+		t.Fatal(err)
+	}
+	l.setPaused(true, "other")
+	if _, err := os.Stat(filepath.Join(dir, "pause")); !os.IsNotExist(err) {
+		t.Error("a pause asked again wrote its file again")
+	}
+	l.setPaused(false, "")
+	if data, _ := os.ReadFile(filepath.Join(dir, "pause.resumed")); string(data) != `{"by":null}` {
+		t.Errorf("resumed %q", data)
+	}
+	l.PauseFile(filepath.Join(dir, "missing", "pause"))
+	l.setPaused(true, "admin")
+	l.PauseFile("")
+	if l.paused {
+		t.Error("a pause outlives its playbook")
+	}
+	l.Checkpoints([]map[string]any{{"type": "vars"}})
+	if out.Len() != 0 {
+		t.Errorf("lines %q", out.String())
+	}
+}
+
+// TestRunResumeFails checks a job whose checkpoints cannot be read, and one whose fact cache
+// cannot be written: each said as its end.
+func TestRunResumeFails(t *testing.T) {
+	var out bytes.Buffer
+	if Run(stream(t, jobstream.Header{Resume: json.RawMessage(`[1]`)}, nil), &out, nil) != 1 || !strings.Contains(out.String(), "checkpoints cannot be read") {
+		t.Errorf("checkpoints that are not: %s", out.String())
+	}
+	was := cacheWrite
+	defer func() { cacheWrite = was }()
+	cacheWrite = func(string) error { return errors.New("no room for the cache") }
+	out.Reset()
+	if Run(stream(t, jobstream.Header{Key: []byte{1}}, nil), &out, nil) != 1 || !strings.Contains(out.String(), "no room for the cache") {
+		t.Errorf("no fact cache: %s", out.String())
+	}
+}
+
+// TestControlPipe checks the pauses that come through the job's control pipe, as the control
+// command writes them (Docker and Podman): read while the job runs, the pipe removed once it
+// ended ; a control command that comes before the job made the pipe waits for it.
+func TestControlPipe(t *testing.T) {
+	wasTemp, wasRun := tempDir, runPlaybook
+	defer func() { tempDir, runPlaybook = wasTemp, wasRun }()
+	dir := t.TempDir()
+	tempDir = func() string { return dir }
+	file := filepath.Join(t.TempDir(), "pause")
+	early := make(chan int)
+	go func() {
+		var b bytes.Buffer
+		early <- Control([]string{string(bytes.TrimSpace(jobstream.ControlLine(true, "admin")))}, &b)
+	}()
+	runPlaybook = func(j ansible.Job, sec ansible.Secrets, jio ansible.IO) {
+		if code := <-early; code != 0 {
+			t.Errorf("an early control: %d", code)
+		}
+		jio.PauseFile(file)
+		waitFor(t, func() bool { data, _ := os.ReadFile(file); return string(data) == `{"by":"admin"}` })
+		var b bytes.Buffer
+		if code := Control([]string{string(bytes.TrimSpace(jobstream.ControlLine(false, "bob")))}, &b); code != 0 {
+			t.Errorf("control %d: %s", code, b.String())
+		}
+		waitFor(t, func() bool { _, err := os.Stat(file); return os.IsNotExist(err) })
+		jio.End(1, "stdout", "success", "", map[string]any{})
+	}
+	var out bytes.Buffer
+	time.Sleep(50 * time.Millisecond)
+	if code := Run(stream(t, jobstream.Header{Playbook: "p"}, nil), &out, make(chan os.Signal)); code != 0 {
+		t.Errorf("exit %d", code)
+	}
+	if _, err := os.Stat(controlPipe()); !os.IsNotExist(err) {
+		t.Error("the control pipe is left")
+	}
+}
+
+// TestControlFails checks a control command given no line, one whose pipe cannot be made, one no
+// job reads ; and a job whose control pipe cannot be made or opened, which runs without it.
+func TestControlFails(t *testing.T) {
+	wasTemp, wasWait := tempDir, controlWait
+	defer func() { tempDir, controlWait = wasTemp, wasWait }()
+	var b bytes.Buffer
+	if Control(nil, &b) != 1 || !strings.Contains(b.String(), "one control line") {
+		t.Errorf("no line: %s", b.String())
+	}
+	tempDir = func() string { return filepath.Join(t.TempDir(), "missing") }
+	b.Reset()
+	if Control([]string{"x"}, &b) != 1 || !strings.Contains(b.String(), "cannot be made") {
+		t.Errorf("no folder: %s", b.String())
+	}
+	if close := openControls(&lines{}); close == nil {
+		t.Error("no closer")
+	} else {
+		close()
+	}
+	dir := t.TempDir()
+	tempDir = func() string { return dir }
+	controlWait = 50 * time.Millisecond
+	b.Reset()
+	if Control([]string{"x"}, &b) != 1 || !strings.Contains(b.String(), "does not read its control pipe") {
+		t.Errorf("no reader: %s", b.String())
+	}
+	_ = os.Remove(controlPipe())
+	_ = os.WriteFile(controlPipe(), nil, 0o000)
+	openControls(&lines{})()
 }

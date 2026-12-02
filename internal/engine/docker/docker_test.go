@@ -34,6 +34,8 @@ type box struct {
 	stopped bool
 	// mounts are what its inspection lists (the Runner's own container)
 	mounts []map[string]string
+	// controls are the control lines its execs were given
+	controls []string
 }
 
 // host is a fake Docker host on a unix socket: images, containers, and what each call did.
@@ -51,6 +53,8 @@ type host struct {
 	vanish bool
 	// auths are the registry logins the pulls came with, by image
 	auths map[string]string
+	// execs are the commands of the execs made, by their id
+	execs map[string][]any
 }
 
 // newHost starts a fake host.
@@ -143,6 +147,18 @@ func (h *host) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewDecoder(r.Body).Decode(&bx.create)
 		h.boxes[id] = bx
 		fmt.Fprintf(w, `{"Id":%q}`, id)
+	case strings.HasPrefix(path, "/exec/"):
+		id, what, _ := strings.Cut(strings.TrimPrefix(path, "/exec/"), "/")
+		cmd := h.execs[id]
+		failed := strings.Contains(cmd[2].(string), "fail")
+		switch {
+		case what == "start" && r.Method == "POST":
+			if failed {
+				w.Write(frame(1, "the job does not read its control pipe\n"))
+			}
+		case what == "json":
+			fmt.Fprintf(w, `{"ExitCode":%d}`, map[bool]int{true: 1}[failed])
+		}
 	case b == nil:
 		answer(404, "No such container")(w)
 	case len(parts) == 2 && parts[1] == "archive":
@@ -173,6 +189,17 @@ func (h *host) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			b.stdin = data
 			h.mu.Unlock()
 		}()
+	case len(parts) == 2 && parts[1] == "exec":
+		var exec map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&exec)
+		h.n++
+		id := fmt.Sprintf("e%d", h.n)
+		if h.execs == nil {
+			h.execs = map[string][]any{}
+		}
+		h.execs[id] = exec["Cmd"].([]any)
+		b.controls = append(b.controls, exec["Cmd"].([]any)[2].(string))
+		fmt.Fprintf(w, `{"Id":%q}`, id)
 	case len(parts) == 2 && parts[1] == "start":
 		b.running = true
 		w.WriteHeader(204)
@@ -247,6 +274,40 @@ func TestStart(t *testing.T) {
 	}
 	if len(h.auths) != 0 {
 		t.Errorf("a public image is pulled without a login: %v", h.auths)
+	}
+}
+
+// TestSend checks a control handed to a running container's job: the Runner's control command
+// run by an exec, its line as its argument ; a command that fails said with what it said, an
+// exec that cannot be made or started, or inspected, said.
+func TestSend(t *testing.T) {
+	h := newHost(t)
+	e := engineOn(t, h)
+	ctx := context.Background()
+	h.images["rte:7"] = true
+	id, err := e.Start(ctx, engine.Spec{JobID: 7, Image: "rte:7"}, strings.NewReader("the job"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Send(ctx, id, []byte(`{"t":"pause"}`+"\n")); err != nil {
+		t.Fatal(err)
+	}
+	h.mu.Lock()
+	cmd := h.execs["e2"]
+	h.mu.Unlock()
+	if len(cmd) != 3 || cmd[0] != AgentPath || cmd[1] != "control" || cmd[2] != `{"t":"pause"}` {
+		t.Errorf("exec %v", cmd)
+	}
+	if err := e.Send(ctx, id, []byte("fail")); err == nil || err.Error() != "its control command ended with status 1: the job does not read its control pipe" {
+		t.Errorf("a control that failed: %v", err)
+	}
+	for _, call := range []string{"POST /containers/" + id + "/exec", "POST /exec/", "GET /exec/"} {
+		h.mu.Lock()
+		h.fail = map[string]func(http.ResponseWriter){call: answer(500, "engine down")}
+		h.mu.Unlock()
+		if err := e.Send(ctx, id, []byte("x")); err == nil || !strings.Contains(err.Error(), "engine down") {
+			t.Errorf("%s refused: %v", call, err)
+		}
 	}
 }
 

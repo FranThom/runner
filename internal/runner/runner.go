@@ -68,6 +68,11 @@ type job struct {
 	// abort tells it was cancelled ; container is its container once started.
 	abort     bool
 	container string
+	// paused tells its pause is wanted: its playbook held before its next task ; by is who asked
+	// the pause or, once it is let go on, who resumed it. ctl orders what goes to its container.
+	paused bool
+	by     string
+	ctl    sync.Mutex
 }
 
 // Runner is the Runner's state: its socket to the controller, the jobs it holds, and the settings
@@ -464,6 +469,8 @@ func (r *Runner) Attach(s *socket.Session) {
 		"capacity": r.capacity(),
 		"running":  r.running(),
 		"spooled":  r.spooled(),
+		// the jobs it holds paused: the controller resumes the ones it no longer wants paused
+		"paused":   r.pausedJobs(),
 		"settings": now,
 		"env":      r.env,
 		// a job may name the image it runs in, and the one it runs in when it names none
@@ -490,6 +497,8 @@ func (r *Runner) Handle(s *socket.Session, msg socket.Message) {
 		r.onRun(s, msg)
 	case "cancel":
 		r.onCancel(msg)
+	case "pause":
+		r.onPause(msg)
 	case "file":
 		if r.cache != nil {
 			r.cache.Deliver(msg)
@@ -529,7 +538,7 @@ func (r *Runner) onWelcome(msg socket.Message) {
 // Args:
 //
 //	s: the socket it came on.
-//	msg: { jobId, contract, sealed, job, paths, files }.
+//	msg: { jobId, contract, sealed, job, paths, files, image, resume }.
 func (r *Runner) onRun(s *socket.Session, msg socket.Message) {
 	id := asInt(msg["jobId"])
 	refuse := func(why string, busy bool) {
@@ -552,11 +561,19 @@ func (r *Runner) onRun(s *socket.Session, msg socket.Message) {
 			refuse(err.Error(), false)
 			return
 		}
+		// a playbook that starts again from its checkpoints: what it restores, sealed as its secrets
+		var resume json.RawMessage
+		if msg["resume"] != nil {
+			if err := socket.OpenJobSecrets(msg["resume"], settings.Token(), id, &resume); err != nil {
+				refuse(err.Error(), false)
+				return
+			}
+		}
 		if image, _ := msg["image"].(string); image != "" && !settings.ImageAllowed(image) {
 			refuse("the image "+image+" is not one this runner runs its jobs in (RTE_IMAGES_ALLOWED)", false)
 			return
 		}
-		r.start(s, id, msg, sec)
+		r.start(s, id, msg, sec, resume)
 	}
 }
 
@@ -569,13 +586,14 @@ func (r *Runner) onRun(s *socket.Session, msg socket.Message) {
 //	id: the job.
 //	msg: the run message.
 //	sec: its secrets.
-func (r *Runner) start(s *socket.Session, id int64, msg socket.Message, sec json.RawMessage) {
+//	resume: what it restores when it starts again from its checkpoints ; none for a first run.
+func (r *Runner) start(s *socket.Session, id int64, msg socket.Message, sec json.RawMessage, resume json.RawMessage) {
 	j := r.jobs[id]
 	if j == nil {
 		j = &job{spool: socket.OpenSpool(settings.SpoolDir(), id)}
 		r.jobs[id] = j
 	}
-	j.running, j.abort, j.container = true, false, ""
+	j.running, j.abort, j.container, j.paused, j.by = true, false, "", false, ""
 	if until, ok := r.cancels[id]; ok {
 		delete(r.cancels, id)
 		if time.Now().Before(until) {
@@ -598,7 +616,9 @@ func (r *Runner) start(s *socket.Session, id int64, msg socket.Message, sec json
 	if auth != nil && auth.ServerAddress == "" {
 		auth.ServerAddress = registryOf(image)
 	}
-	h := jobstream.Header{ID: id, Extravars: extravarsOf(spec["extravars"]), LastOrder: asInt(spec["lastOrder"]), Secrets: sec}
+	// its own key, which seals its checkpoints in its container (never the Runner's token)
+	key, _ := socket.JobKey(settings.Token(), id)
+	h := jobstream.Header{ID: id, Extravars: extravarsOf(spec["extravars"]), LastOrder: asInt(spec["lastOrder"]), Secrets: sec, Key: key, Resume: resume}
 	transfer := r.effective()["files"] == "transfer" && (given["playbooks"] != nil || len(asList(given["inventories"])) > 0)
 	cache, eng := r.cache, r.engine
 	box := engine.Spec{JobID: id, Image: image, Auth: auth}
@@ -668,6 +688,11 @@ func (r *Runner) finish(j *job, id int64) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	j.running = false
+	if j.paused {
+		// its pause goes with it
+		j.paused = false
+		r.savePauses()
+	}
 	if j.spool.Done() {
 		j.spool.Remove()
 		delete(r.jobs, id)
@@ -770,6 +795,10 @@ func (r *Runner) run(j *job, h jobstream.Header, paths, given map[string]any, tr
 	r.mu.Lock()
 	j.container = id
 	abort := j.abort
+	// a pause that came while its container started
+	if j.paused {
+		r.sendPause(j, h.ID)
+	}
 	r.mu.Unlock()
 	if abort {
 		go func() { _ = eng.Stop(ctx, id) }()
@@ -1067,6 +1096,129 @@ func (r *Runner) onCancel(msg socket.Message) {
 	}
 }
 
+// ─── a pause ──────────────────────────────────────────────────────────────────
+
+// onPause holds a job's playbook before its next task, or lets it go on, as the controller's own
+// Runner does: the job's pause wanted or no longer, kept on disk for a Runner that restarts, and
+// written on its container's stdin (its agent makes or removes the playbook's pause file). A job
+// it does not run is left. The caller holds the lock.
+//
+// Args:
+//
+//	msg: { jobId, paused, by }.
+func (r *Runner) onPause(msg socket.Message) {
+	id := asInt(msg["jobId"])
+	j := r.jobs[id]
+	if j == nil || !j.running {
+		return
+	}
+	paused, _ := msg["paused"].(bool)
+	by, _ := msg["by"].(string)
+	if len(by) > 250 {
+		by = by[:250]
+	}
+	if paused == j.paused {
+		return
+	}
+	j.paused = paused
+	if by != "" || !paused {
+		j.by = by
+	}
+	r.savePauses()
+	if paused {
+		logger.Notice("Runner: job %d pauses before its next task", id)
+	} else {
+		logger.Notice("Runner: job %d goes on", id)
+	}
+	r.sendPause(j, id)
+}
+
+// sendPause writes a job's pause as it is wanted now on its container's stdin, in the
+// background: one write at a time per job, each the latest wanted, so the last one is right
+// whatever order they ran in. Nothing goes before its container started (run sends it then). The
+// caller holds the lock.
+//
+// Args:
+//
+//	j: the job.
+//	id: its id.
+func (r *Runner) sendPause(j *job, id int64) {
+	eng := r.engine
+	if j.container == "" || eng == nil {
+		return
+	}
+	go func() {
+		j.ctl.Lock()
+		defer j.ctl.Unlock()
+		r.mu.Lock()
+		cid, line := j.container, jobstream.ControlLine(j.paused, j.by)
+		r.mu.Unlock()
+		if err := eng.Send(context.Background(), cid, line); err != nil {
+			logger.Warning("Runner: the pause of job %d did not reach its container: %v", id, err)
+		}
+	}()
+}
+
+// pausedJobs lists the jobs it holds paused, in order. The caller holds the lock.
+//
+// Returns:
+//
+//	Their ids.
+func (r *Runner) pausedJobs() []int64 {
+	ids := []int64{}
+	for _, id := range r.running() {
+		if r.jobs[id].paused {
+			ids = append(ids, id)
+		}
+	}
+	return ids
+}
+
+// pausesFile is where the jobs' pauses are kept, beside their spools.
+//
+// Returns:
+//
+//	The file.
+func pausesFile() string { return filepath.Join(settings.SpoolDir(), "pauses.json") }
+
+// savePauses keeps the jobs' pauses on disk: who paused each job held paused, by its id. A Runner
+// that restarts holds them again, says them in its hello, and the controller resumes the ones it
+// no longer wants paused. The caller holds the lock.
+func (r *Runner) savePauses() {
+	kept := map[string]string{}
+	for _, id := range r.pausedJobs() {
+		kept[strconv.FormatInt(id, 10)] = r.jobs[id].by
+	}
+	data, _ := json.Marshal(kept)
+	tmp := pausesFile() + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		logger.Warning("Runner: the jobs' pauses cannot be kept: %v", err)
+		return
+	}
+	_ = os.Rename(tmp, pausesFile())
+}
+
+// loadPauses reads the jobs' pauses an earlier start kept.
+//
+// Returns:
+//
+//	Who paused each job, by its id ; none when none were kept.
+func loadPauses() map[int64]string {
+	out := map[int64]string{}
+	data, err := os.ReadFile(pausesFile())
+	if err != nil {
+		return out
+	}
+	var kept map[string]string
+	_ = json.Unmarshal(data, &kept)
+	for k, by := range kept {
+		if id, err := strconv.ParseInt(k, 10, 64); err == nil && id > 0 {
+			out[id] = by
+		}
+	}
+	return out
+}
+
 // toNumberText says a JSON value that should be a number.
 //
 // Args:
@@ -1145,6 +1297,7 @@ func (r *Runner) ResumeSpools() error {
 		return err
 	}
 	found := r.containers()
+	pauses := loadPauses()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for _, e := range entries {
@@ -1163,6 +1316,11 @@ func (r *Runner) ResumeSpools() error {
 			delete(found, id)
 			j.running, j.container = true, cid
 			logger.Notice("Runner: job %d's container is still there: following it again", id)
+			// its pause held again, and written again on its container (one that did not reach it)
+			if by, ok := pauses[id]; ok {
+				j.paused, j.by = true, by
+				r.sendPause(j, id)
+			}
 			last, order, eng := sp.Seq, sp.LastOrder(), r.engine
 			go func() {
 				r.follow(j, id, eng, cid, last, order)
@@ -1172,6 +1330,8 @@ func (r *Runner) ResumeSpools() error {
 		}
 		sp.Append(socket.Item{"kind": "abandon", "message": "the runner restarted while the playbook ran"})
 	}
+	// the pauses of the jobs it no longer runs: forgotten
+	r.savePauses()
 	// the containers of jobs it holds no more: removed
 	for id, cid := range found {
 		logger.Notice("Runner: removing the container of job %d, a job it no longer holds", id)

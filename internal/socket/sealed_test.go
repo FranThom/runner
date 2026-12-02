@@ -85,3 +85,26 @@ func TestSealFailures(t *testing.T) {
 		t.Error("an object read into a number")
 	}
 }
+
+// TestSealWithKey checks that a job's key (what its container gets) seals what the token opens,
+// and that a key of another length is refused.
+func TestSealWithKey(t *testing.T) {
+	key, err := JobKey("token-0123456789abcdef", 9)
+	if err != nil || len(key) != 32 {
+		t.Fatalf("key %d, %v", len(key), err)
+	}
+	if _, err := JobKey("", 9); err == nil {
+		t.Error("a key without a token")
+	}
+	s, err := SealWithKey([]any{"x"}, key, 9)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	if err := OpenJobSecrets(map[string]any{"v": float64(1), "iv": s.IV, "tag": s.Tag, "data": s.Data}, "token-0123456789abcdef", 9, &got); err != nil || got[0] != "x" {
+		t.Errorf("opened %v, %v", got, err)
+	}
+	if _, err := SealWithKey("x", key[:16], 9); err == nil {
+		t.Error("sealed with a short key")
+	}
+}
