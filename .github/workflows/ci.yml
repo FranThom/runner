@@ -142,7 +142,9 @@ jobs:
   # API ; one job ends successfully, one stopped ends as aborted, one is paused before its next
   # task and resumed through attaches of their own, and one reads the volumes of a
   # pod that stands for the Runner's (RTE_JOB_MOUNTS): a file on its ReadWriteOnce claim and its
-  # secret's key (the integration tag).
+  # secret's key ; one is placed by RTE_JOB_* on the node's label, with a PriorityClass,
+  # requests and limits and an affinity, its toleration only read back from the pod's spec:
+  # tainting the one node would keep the other jobs off it (the integration tag).
   kubernetes:
     name: Playbook (kubernetes)
     runs-on: ubuntu-latest
@@ -226,13 +228,20 @@ jobs:
           kubectl wait --for=condition=Ready pod/af-runner-0 --timeout=180s
           echo "AF_K8S_SELF=af-runner-0" >> "$GITHUB_ENV"
 
+      # what a placed job's pod asks for: the node's label and a PriorityClass
+      - name: The node's label and a PriorityClass
+        run: |
+          set -euo pipefail
+          kubectl label node --all af-ci/jobs=yes
+          kubectl create priorityclass af-ci-jobs --value=1000
+
       - name: Run a playbook
         env:
           AF_K8S_TOKEN_FILE: ${{ runner.temp }}/token
           AF_K8S_CA: ${{ runner.temp }}/ca.crt
           AF_RUNNER_IMAGE: af-ci/ansibleforms-rte-runner:ci
           RTE_IMAGE: ghcr.io/ansibleforms/ansibleforms-rte-core:7
-        run: go test -tags integration -count=1 -v -run 'TestRealPlaybook|TestRealPause|TestRealMounts' ./internal/engine/kubernetes
+        run: go test -tags integration -count=1 -v -run 'TestRealPlaybook|TestRealPause|TestRealMounts|TestRealScheduling' ./internal/engine/kubernetes
 
       - name: The pods, when it failed
         if: failure()

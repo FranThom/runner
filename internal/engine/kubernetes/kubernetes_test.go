@@ -285,8 +285,8 @@ func TestStart(t *testing.T) {
 				t.Errorf("%s: the pod has no %s: %s", protocol, want, raw)
 			}
 		}
-		// without RTE_JOB_MOUNTS : no volume of the Runner's, no node, no fsGroup
-		for _, unwanted := range []string{`"affinity"`, `"fsGroup"`, `"shared-`} {
+		// without RTE_JOB_MOUNTS nor the jobs' placing: no volume of the Runner's, no node, no fsGroup
+		for _, unwanted := range []string{`"affinity"`, `"fsGroup"`, `"shared-`, `"nodeSelector"`, `"tolerations"`, `"priorityClassName"`, `"resources"`} {
 			if strings.Contains(string(raw), unwanted) {
 				t.Errorf("%s: the pod has %s: %s", protocol, unwanted, raw)
 			}
@@ -312,13 +312,16 @@ func TestStart(t *testing.T) {
 
 // TestStartFails checks what keeps a pod from starting, each said, the pod removed: a create
 // refused, a pod stuck on its image, an init container failed, a pod ended, one that never runs,
-// one gone, an attach refused, a token gone, a job that cannot be read or written.
+// one the scheduler places nowhere, one gone, an attach refused, a token gone, a job that cannot
+// be read or written.
 func TestStartFails(t *testing.T) {
 	wasPoll, wasTimeout := pollEvery, startTimeout
 	pollEvery = time.Millisecond
 	defer func() { pollEvery, startTimeout = wasPoll, wasTimeout }()
 	waitingPull := `{"phase":"Pending","containerStatuses":[{"name":"job","state":{"waiting":{"reason":"ImagePullBackOff","message":"no such image"}}}]}`
 	initFailed := `{"phase":"Pending","initContainerStatuses":[{"name":"agent","state":{"terminated":{"exitCode":127,"reason":"Error"}}}]}`
+	noNode := "0/3 nodes are available: 3 node(s) didn't match Pod's node affinity/selector."
+	unschedulable := `{"phase":"Pending","conditions":[{"type":"PodScheduled","status":"False","reason":"Unschedulable","message":"` + noNode + `"}]}`
 	for name, c := range map[string]struct {
 		statuses []string
 		fail     [2]string
@@ -332,6 +335,7 @@ func TestStartFails(t *testing.T) {
 		"an init container failed":  {statuses: []string{initFailed}, want: "its agent container ended at once (status 127, Error)"},
 		"a pod that ended":          {statuses: []string{`{"phase":"Failed","reason":"Evicted"}`}, want: "ended before its job came (Failed Evicted)"},
 		"a pod that never runs":     {statuses: []string{`{"phase":"Pending"}`}, timeout: 20 * time.Millisecond, want: "did not start in"},
+		"a pod placed nowhere":      {statuses: []string{unschedulable}, timeout: 20 * time.Millisecond, want: "did not start in 20ms: Unschedulable: " + noNode},
 		"a pod gone":                {failOn: "GET /af-job", fail: [2]string{"404", "plain gone"}, want: "plain gone (404)"},
 		"an attach refused":         {failOn: "GET /af-job-0-x1/attach", fail: [2]string{"403", "no"}, want: "stdin cannot be attached"},
 		"a job that cannot be read": {stdin: iotest.ErrReader(errors.New("broken")), want: "the job cannot be read: broken"},
@@ -618,5 +622,95 @@ func TestJobMountsRefused(t *testing.T) {
 	a.raw["GET /persistentvolumeclaims/af-data"] = `{"spec":{"accessModes":["ReadWriteMany"]}}`
 	if _, err := e.Start(context.Background(), engine.Spec{Image: "rte:1"}, strings.NewReader("")); err != nil {
 		t.Errorf("once the claim can be read: %v", err)
+	}
+}
+
+// TestJobScheduling checks the jobs' pods placed and sized as their settings say: the
+// nodeSelector, tolerations, affinity and priority class on the pod, the resources on its init
+// and job containers ; with a ReadWriteOnce claim, the pin added to the affinity, which stays the
+// same for the next job.
+func TestJobScheduling(t *testing.T) {
+	was := pollEvery
+	pollEvery = time.Millisecond
+	defer func() { pollEvery = was }()
+	userAffinity := func() map[string]any {
+		return map[string]any{"nodeAffinity": map[string]any{"requiredDuringSchedulingIgnoredDuringExecution": map[string]any{
+			"nodeSelectorTerms": []any{map[string]any{"matchExpressions": []any{map[string]any{"key": "kubernetes.io/os", "operator": "In", "values": []any{"linux"}}}}}}}}
+	}
+	place := func(e *Engine) {
+		e.cfg.NodeSelector = map[string]string{"pool": "jobs"}
+		e.cfg.Tolerations = []map[string]any{{"key": "jobs", "operator": "Exists", "effect": "NoSchedule"}}
+		e.cfg.Affinity = userAffinity()
+		e.cfg.PriorityClassName = "batch"
+		e.cfg.Resources = map[string]any{"requests": map[string]any{"cpu": "250m"}, "limits": map[string]any{"memory": "1Gi"}}
+	}
+	terms := `"nodeSelectorTerms":[{"matchExpressions":[{"key":"kubernetes.io/os","operator":"In","values":["linux"]}]`
+	pin := `"matchFields":[{"key":"metadata.name","operator":"In","values":["node-1"]}]`
+	a := newAPI(t)
+	e := engineOn(t, a)
+	place(e)
+	a2, e2 := mountsOn(t, `["ReadWriteOnce"]`, Mount{Source: "/app/dist/persistent/vars", Target: "/vars"})
+	place(e2)
+	for _, c := range []struct {
+		a      *api
+		e      *Engine
+		pinned bool
+	}{{a, e, false}, {a2, e2, true}} {
+		for i := range 2 {
+			if _, err := c.e.Start(context.Background(), engine.Spec{JobID: int64(i), Image: "rte:1"}, strings.NewReader("")); err != nil {
+				t.Fatal(err)
+			}
+		}
+		c.a.mu.Lock()
+		for name, p := range c.a.pods {
+			raw, _ := json.Marshal(p.spec)
+			want := []string{`"nodeSelector":{"pool":"jobs"}`, `"tolerations":[{"effect":"NoSchedule","key":"jobs","operator":"Exists"}]`,
+				`"priorityClassName":"batch"`, `"name":"job","resources":{"limits":{"memory":"1Gi"},"requests":{"cpu":"250m"}}`, terms + "}]"}
+			if c.pinned {
+				want[4] = terms + "," + pin + "}]"
+			}
+			for _, w := range want {
+				if !strings.Contains(string(raw), w) {
+					t.Errorf("pinned %v: the pod %s has no %s: %s", c.pinned, name, w, raw)
+				}
+			}
+			if strings.Count(string(raw), `"resources":{"limits":{"memory":"1Gi"},"requests":{"cpu":"250m"}}`) != 2 {
+				t.Errorf("pinned %v: the init and job containers do not both have the resources: %s", c.pinned, raw)
+			}
+		}
+		c.a.mu.Unlock()
+		if raw, _ := json.Marshal(c.e.cfg.Affinity); !strings.Contains(string(raw), terms+"}]") || strings.Contains(string(raw), "metadata.name") {
+			t.Errorf("pinned %v: RTE_JOB_AFFINITY changed: %s", c.pinned, raw)
+		}
+	}
+}
+
+// TestAffinity checks a claim's pin added to RTE_JOB_AFFINITY: none without either, the user's
+// as it is without a pin, the pin alone without the user's, the pin added to each required node
+// term (ORed), the pod (anti-)affinity and preferred terms kept, and a term that is no object or
+// a nodeAffinity of another shape not a panic.
+func TestAffinity(t *testing.T) {
+	pinTerm := `{"matchFields":[{"key":"metadata.name","operator":"In","values":["n1"]}]}`
+	only := `{"nodeAffinity":{"requiredDuringSchedulingIgnoredDuringExecution":{"nodeSelectorTerms":[` + pinTerm + `]}}}`
+	for _, c := range []struct{ user, node, want string }{
+		{``, ``, `null`},
+		{`{"podAntiAffinity":{"x":1}}`, ``, `{"podAntiAffinity":{"x":1}}`},
+		{``, `n1`, only},
+		{`{}`, `n1`, only},
+		{`{"nodeAffinity":"odd"}`, `n1`, only},
+		{`{"podAffinity":{"a":1},"nodeAffinity":{"preferredDuringSchedulingIgnoredDuringExecution":[{"weight":1}]}}`, `n1`,
+			`{"nodeAffinity":{"preferredDuringSchedulingIgnoredDuringExecution":[{"weight":1}],"requiredDuringSchedulingIgnoredDuringExecution":{"nodeSelectorTerms":[` + pinTerm + `]}},"podAffinity":{"a":1}}`},
+		{`{"nodeAffinity":{"requiredDuringSchedulingIgnoredDuringExecution":{"nodeSelectorTerms":[{"matchExpressions":[1]},{"matchFields":[2]},"odd"]}}}`, `n1`,
+			`{"nodeAffinity":{"requiredDuringSchedulingIgnoredDuringExecution":{"nodeSelectorTerms":[` +
+				`{"matchExpressions":[1],"matchFields":[{"key":"metadata.name","operator":"In","values":["n1"]}]},` +
+				`{"matchFields":[2,{"key":"metadata.name","operator":"In","values":["n1"]}]},"odd"]}}}`},
+	} {
+		var user map[string]any
+		if c.user != "" {
+			_ = json.Unmarshal([]byte(c.user), &user)
+		}
+		if raw, _ := json.Marshal(affinity(user, c.node)); string(raw) != c.want {
+			t.Errorf("%s on %q:\n got %s\nwant %s", c.user, c.node, raw, c.want)
+		}
 	}
 }

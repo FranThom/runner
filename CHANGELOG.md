@@ -9,6 +9,7 @@ The changes made to the Runner between two releases wait under Unreleased and go
 
 - **A repository's folder:** a repository's own checkout is read from the folder the controller names as its root
 - **Pause and resume:** a playbook job pauses before its next task, and resumes there or from its checkpoints
+- **Placing the jobs' pods:** `RTE_JOB_NODE_SELECTOR`, `RTE_JOB_TOLERATIONS`, `RTE_JOB_AFFINITY`, `RTE_JOB_PRIORITY_CLASS_NAME` and `RTE_JOB_RESOURCES` set where each job's pod runs and what its containers ask for, on Kubernetes; a ReadWriteOnce claim's pin is added to the affinity
 
 ## 7.9.0
 

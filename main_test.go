@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/ansibleforms/runner/internal/engine/docker"
+	"github.com/ansibleforms/runner/internal/engine/kubernetes"
 	"github.com/ansibleforms/runner/internal/settings"
 	"github.com/ansibleforms/runner/internal/shutdown"
 	"github.com/ansibleforms/runner/internal/version"
@@ -331,6 +332,17 @@ func TestNewEngine(t *testing.T) {
 	t.Setenv("KUBERNETES_SERVICE_HOST", "10.96.0.1")
 	t.Setenv("KUBERNETES_SERVICE_PORT", "443")
 	t.Setenv("RTE_NAMESPACE", "jobs")
+	t.Setenv("RTE_JOB_NODE_SELECTOR", `{"pool":"jobs"}`)
+	t.Setenv("RTE_JOB_TOLERATIONS", `[{"key":"jobs","operator":"Exists"}]`)
+	t.Setenv("RTE_JOB_AFFINITY", `{"podAntiAffinity":{}}`)
+	t.Setenv("RTE_JOB_PRIORITY_CLASS_NAME", "batch")
+	t.Setenv("RTE_JOB_RESOURCES", `{"limits":{"memory":"1Gi"}}`)
+	var placed kubernetes.Config
+	placeJobs(&placed)
+	if raw, _ := json.Marshal([]any{placed.NodeSelector, placed.Tolerations, placed.Affinity, placed.PriorityClassName, placed.Resources}); string(raw) !=
+		`[{"pool":"jobs"},[{"key":"jobs","operator":"Exists"}],{"podAntiAffinity":{}},"batch",{"limits":{"memory":"1Gi"}}]` {
+		t.Errorf("the jobs' pods placed by %s", raw)
+	}
 	was := settings.ServiceAccount
 	defer func() { settings.ServiceAccount = was }()
 	settings.ServiceAccount = t.TempDir()
