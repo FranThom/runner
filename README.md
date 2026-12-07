@@ -55,6 +55,7 @@ The Runner's reference lives on [ansibleforms.com](https://ansibleforms.com), wi
 | [An image per job](https://ansibleforms.com/rte/runner/#an-image-per-job) | The image a job runs in, `RTE_IMAGES_ALLOWED` and registry logins |
 | [Kubernetes](https://ansibleforms.com/rte/runner/kubernetes.html) | A pod per job, its Role ([deploy/kubernetes-rbac.yaml](deploy/kubernetes-rbac.yaml)) and its pod |
 | [The Runner's volumes](https://ansibleforms.com/rte/runner/kubernetes.html#the-runners-volumes-in-the-jobs) | `RTE_JOB_MOUNTS` on Kubernetes: claims, secrets and configMaps |
+| [Placing the jobs' pods](https://ansibleforms.com/rte/runner/kubernetes.html#placing-the-jobs-pods) | `RTE_JOB_*` on Kubernetes: nodeSelector, tolerations, affinity, priority class and resources |
 | [Settings](https://ansibleforms.com/rte/runner/settings.html) | Every environment variable it reads, and its default |
 
 ## Contributing

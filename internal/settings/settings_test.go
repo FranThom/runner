@@ -17,7 +17,8 @@ func clear(t *testing.T) {
 	t.Helper()
 	for _, k := range []string{"RTE_SPOOL_PATH", "RTE_CACHE_PATH", "ANSIBLE_PATH", "INVENTORY_PATH", "REPO_PATH", "RTE_MODE", "PORT", "LISTEN_HOST",
 		"RTE_NAME", "RTE_TOKEN", "RTE_JOIN_TOKEN", "RTE_URL", "CONTROLLER_URL", "APP_URL", "CONTROLLER_TLS_VERIFY", "APP_TLS_VERIFY",
-		"HTTPS", "HTTPS_CERT", "HTTPS_KEY", "METRICS_TOKEN", "RTE_MAX_JOBS", "RTE_CACHE_MB", "RTE_FILES", "RTE_DRAIN_SECONDS", "RTE_ENGINE", "RTE_JOB_MOUNTS", "RTE_IMAGES_ALLOWED"} {
+		"HTTPS", "HTTPS_CERT", "HTTPS_KEY", "METRICS_TOKEN", "RTE_MAX_JOBS", "RTE_CACHE_MB", "RTE_FILES", "RTE_DRAIN_SECONDS", "RTE_ENGINE", "RTE_JOB_MOUNTS", "RTE_IMAGES_ALLOWED",
+		"RTE_JOB_NODE_SELECTOR", "RTE_JOB_TOLERATIONS", "RTE_JOB_AFFINITY", "RTE_JOB_PRIORITY_CLASS_NAME", "RTE_JOB_RESOURCES"} {
 		t.Setenv(k, "")
 	}
 }
@@ -338,6 +339,64 @@ func TestJobMounts(t *testing.T) {
 	t.Setenv("RTE_ENGINE", "docker")
 	if p := Problems(); len(p) != 0 {
 		t.Errorf("mounts on docker: %v", p)
+	}
+}
+
+// TestJobScheduling checks the settings that place the jobs' pods: none by default, each read
+// as its JSON, and one that is not JSON of its shape a problem that names it.
+func TestJobScheduling(t *testing.T) {
+	clear(t)
+	sel, errSel := JobNodeSelector()
+	tol, errTol := JobTolerations()
+	aff, errAff := JobAffinity()
+	res, errRes := JobResources()
+	if sel != nil || tol != nil || aff != nil || res != nil || JobPriorityClassName() != "" || errors.Join(errSel, errTol, errAff, errRes) != nil {
+		t.Errorf("none: %v %v %v %v %v", sel, tol, aff, res, errors.Join(errSel, errTol, errAff, errRes))
+	}
+	t.Setenv("RTE_JOB_NODE_SELECTOR", ` {"pool":"jobs"} `)
+	t.Setenv("RTE_JOB_TOLERATIONS", `[{"key":"jobs","operator":"Exists","effect":"NoSchedule"}]`)
+	t.Setenv("RTE_JOB_AFFINITY", `{"podAntiAffinity":{}}`)
+	t.Setenv("RTE_JOB_RESOURCES", `{"requests":{"cpu":"250m"},"limits":{"memory":"1Gi"}}`)
+	t.Setenv("RTE_JOB_PRIORITY_CLASS_NAME", " batch ")
+	sel, errSel = JobNodeSelector()
+	tol, errTol = JobTolerations()
+	aff, errAff = JobAffinity()
+	res, errRes = JobResources()
+	if err := errors.Join(errSel, errTol, errAff, errRes); err != nil || sel["pool"] != "jobs" || tol[0]["key"] != "jobs" ||
+		aff["podAntiAffinity"] == nil || res["limits"].(map[string]any)["memory"] != "1Gi" || JobPriorityClassName() != "batch" {
+		t.Errorf("set: %v %v %v %v %v", sel, tol, aff, res, err)
+	}
+	t.Setenv("RTE_TOKEN", "token-0123456789abcdef")
+	t.Setenv("CONTROLLER_URL", "https://forms.example.com")
+	t.Setenv("RTE_ENGINE", "kubernetes")
+	if p := Problems(); len(p) != 0 {
+		t.Errorf("set: %v", p)
+	}
+	t.Setenv("RTE_JOB_RESOURCES", `null`)
+	if res, err := JobResources(); res != nil || err != nil {
+		t.Errorf("null resources: %v %v", res, err)
+	}
+	// a number is a quantity, a null one is left out
+	t.Setenv("RTE_JOB_RESOURCES", `{"requests":{"cpu":0.5,"memory":"1.5Gi","ephemeral-storage":"1e9"},"limits":{"cpu":null}}`)
+	if res, err := JobResources(); err != nil || res["requests"].(map[string]any)["cpu"] != 0.5 || len(res["limits"].(map[string]any)) != 0 {
+		t.Errorf("quantities: %v %v", res, err)
+	}
+	for _, c := range []struct{ name, bad string }{{"RTE_JOB_NODE_SELECTOR", `{"pool":1}`}, {"RTE_JOB_TOLERATIONS", `{"key":"jobs"}`},
+		{"RTE_JOB_AFFINITY", `[]`}, {"RTE_JOB_RESOURCES", `{"requests":`}, {"RTE_JOB_RESOURCES", `{"cpu":"1"}`}, {"RTE_JOB_RESOURCES", `{"requests":"x"}`},
+		{"RTE_JOB_RESOURCES", `{"request":{"cpu":"1"}}`}, {"RTE_JOB_RESOURCES", `{"limits":{"memory":"2 GB"}}`},
+		{"RTE_JOB_RESOURCES", `{"limits":{"cpu":"lots"}}`}, {"RTE_JOB_RESOURCES", `{"limits":{"cpu":true}}`}} {
+		was := os.Getenv(c.name)
+		t.Setenv(c.name, c.bad)
+		t.Setenv("RTE_ENGINE", "kubernetes")
+		if p := Problems(); len(p) != 1 || !strings.HasPrefix(p[0], c.name+" is not ") {
+			t.Errorf("%s=%s: %v", c.name, c.bad, p)
+		}
+		// read on kubernetes only
+		t.Setenv("RTE_ENGINE", "docker")
+		if p := Problems(); len(p) != 0 {
+			t.Errorf("docker, %s=%s: %v", c.name, c.bad, p)
+		}
+		t.Setenv(c.name, was)
 	}
 }
 

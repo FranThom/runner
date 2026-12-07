@@ -7,9 +7,11 @@
 package settings
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -485,6 +487,140 @@ func JobMounts() ([]JobMount, error) {
 	return mounts, nil
 }
 
+// ─── where the jobs' pods run (Kubernetes) ────────────────────────────────────
+
+// jobJSON reads a setting that holds a field of the jobs' pods as JSON.
+//
+// Args:
+//
+//	name: the variable.
+//	what: what its JSON has to be, for the error.
+//	out: what it is read into ; left alone when the variable is unset or blank.
+//
+// Errors:
+//
+//	When it is not JSON of that shape.
+func jobJSON(name, what string, out any) error {
+	raw := strings.TrimSpace(os.Getenv(name))
+	if raw == "" {
+		return nil
+	}
+	if err := json.Unmarshal([]byte(raw), out); err != nil {
+		return fmt.Errorf("%s is not %s: %v", name, what, err)
+	}
+	return nil
+}
+
+// JobNodeSelector is the nodeSelector of the jobs' pods (RTE_JOB_NODE_SELECTOR, a JSON object of
+// strings).
+//
+// Returns:
+//
+//	The node labels ; none by default.
+//
+// Errors:
+//
+//	When it is not a JSON object of strings.
+func JobNodeSelector() (map[string]string, error) {
+	var v map[string]string
+	if err := jobJSON("RTE_JOB_NODE_SELECTOR", "a JSON object of strings", &v); err != nil {
+		return nil, err
+	}
+	return v, nil
+}
+
+// JobTolerations are the tolerations of the jobs' pods (RTE_JOB_TOLERATIONS, a JSON array of
+// objects).
+//
+// Returns:
+//
+//	The tolerations ; none by default.
+//
+// Errors:
+//
+//	When it is not a JSON array of objects.
+func JobTolerations() ([]map[string]any, error) {
+	var v []map[string]any
+	if err := jobJSON("RTE_JOB_TOLERATIONS", "a JSON array of objects", &v); err != nil {
+		return nil, err
+	}
+	return v, nil
+}
+
+// JobAffinity is the affinity of the jobs' pods (RTE_JOB_AFFINITY, a JSON object). A claim only
+// ReadWriteOnce still pins them to the Runner's node.
+//
+// Returns:
+//
+//	The affinity ; none by default.
+//
+// Errors:
+//
+//	When it is not a JSON object.
+func JobAffinity() (map[string]any, error) {
+	var v map[string]any
+	if err := jobJSON("RTE_JOB_AFFINITY", "a JSON object", &v); err != nil {
+		return nil, err
+	}
+	return v, nil
+}
+
+// JobPriorityClassName is the priority class of the jobs' pods (RTE_JOB_PRIORITY_CLASS_NAME).
+//
+// Returns:
+//
+//	The class ; none by default.
+func JobPriorityClassName() string {
+	return strings.TrimSpace(os.Getenv("RTE_JOB_PRIORITY_CLASS_NAME"))
+}
+
+// quantity is a Kubernetes quantity written as a string, such as 250m, 1.5, 2Gi or 1e3.
+var quantity = regexp.MustCompile(`^[+-]?([0-9]+(\.[0-9]*)?|\.[0-9]+)([KMGTPE]i|[numkMGTPE]|[eE][+-]?[0-9]+)?$`)
+
+// JobResources are the resources of a job's containers (RTE_JOB_RESOURCES, a JSON object with
+// requests and limits, each an object of quantities).
+//
+// Returns:
+//
+//	The resources ; none by default, so a LimitRange gives its defaults. A null quantity is left
+//	out.
+//
+// Errors:
+//
+//	When it is not a JSON object of requests and limits, or a quantity is not one.
+func JobResources() (map[string]any, error) {
+	const what = "a JSON object of requests and limits, each an object of quantities"
+	var v map[string]map[string]any
+	if err := jobJSON("RTE_JOB_RESOURCES", what, &v); err != nil {
+		return nil, err
+	}
+	if v == nil {
+		return nil, nil
+	}
+	out := map[string]any{}
+	for k, quantities := range v {
+		// a typo such as {"cpu":"1"} or "2 GB" would otherwise fail every job's pod, not the start
+		if k != "requests" && k != "limits" {
+			return nil, fmt.Errorf("RTE_JOB_RESOURCES is not %s: %q is neither requests nor limits", what, k)
+		}
+		for name, q := range quantities {
+			switch q := q.(type) {
+			case nil:
+				delete(quantities, name)
+			case float64:
+			case string:
+				if !quantity.MatchString(q) {
+					return nil, fmt.Errorf("RTE_JOB_RESOURCES is not %s: %s.%s %q is not a quantity", what, k, name, q)
+				}
+			default:
+				return nil, fmt.Errorf("RTE_JOB_RESOURCES is not %s: %s.%s is not a quantity", what, k, name)
+			}
+		}
+		out[k] = quantities
+	}
+	return out, nil
+}
+
 // ProcessMaxBuffer is the most of a playbook's stream stored (PROCESS_MAX_BUFFER), 50 MiB by
 // default.
 //
@@ -635,6 +771,18 @@ func Problems() []string {
 	} else if len(mounts) > 0 && Engine() == "kubernetes" && Namespace() != OwnNamespace() {
 		// a pod mounts only the claims, secrets and config maps of its own namespace
 		problems = append(problems, fmt.Sprintf("RTE_JOB_MOUNTS on kubernetes needs the jobs' pods in the Runner's own namespace %s, not RTE_NAMESPACE=%s", OwnNamespace(), Namespace()))
+	}
+	if Engine() == "kubernetes" {
+		// only the kubernetes engine reads them: a Docker Runner is not stopped by them
+		_, errSelector := JobNodeSelector()
+		_, errTolerations := JobTolerations()
+		_, errAffinity := JobAffinity()
+		_, errResources := JobResources()
+		for _, err := range []error{errSelector, errTolerations, errAffinity, errResources} {
+			if err != nil {
+				problems = append(problems, err.Error())
+			}
+		}
 	}
 	if len(Token()) < 16 {
 		problems = append(problems, "set RTE_TOKEN (at least 16 characters)")

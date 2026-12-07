@@ -9,6 +9,10 @@
 // are on (a persistentVolumeClaim, a secret or a configMap), at the paths the job sees them: a
 // claim only ReadWriteOnce pins the job's pod to the Runner's node, where it is attached.
 //
+// RTE_JOB_NODE_SELECTOR, RTE_JOB_TOLERATIONS, RTE_JOB_AFFINITY, RTE_JOB_PRIORITY_CLASS_NAME and
+// RTE_JOB_RESOURCES place each job's pod and size its containers, the agent's included ; a claim's
+// pin is added to each required node term of the affinity.
+//
 // The Runner's service account needs a Role on pods (create, get, list, patch, delete), pods/log
 // (get), pods/attach (create, get) and persistentvolumeclaims (get): deploy/kubernetes-rbac.yaml.
 package kubernetes
@@ -81,6 +85,16 @@ type Config struct {
 	Self string
 	// Mounts are the paths of the Runner's pod each job's pod gets (RTE_JOB_MOUNTS).
 	Mounts []Mount
+	// NodeSelector is the jobs' pods' nodeSelector (RTE_JOB_NODE_SELECTOR).
+	NodeSelector map[string]string
+	// Tolerations are the jobs' pods' tolerations (RTE_JOB_TOLERATIONS).
+	Tolerations []map[string]any
+	// Affinity is the jobs' pods' affinity (RTE_JOB_AFFINITY), a claim's pin added to it.
+	Affinity map[string]any
+	// PriorityClassName is the jobs' pods' priority class (RTE_JOB_PRIORITY_CLASS_NAME).
+	PriorityClassName string
+	// Resources are the requests and limits of a job's containers (RTE_JOB_RESOURCES).
+	Resources map[string]any
 }
 
 // Mount is a path of the Runner's pod each job's pod gets (RTE_JOB_MOUNTS).
@@ -329,28 +343,41 @@ func (e *Engine) pod(spec engine.Spec, sh *shared) map[string]any {
 	if sh.fsGroup != nil {
 		security["fsGroup"] = *sh.fsGroup
 	}
+	job := map[string]any{
+		"name": "job", "image": spec.Image, "command": []string{AgentPath, "job"}, "env": env,
+		"stdin": true, "stdinOnce": false, "tty": false,
+		"volumeMounts":    mounts,
+		"securityContext": containerSecurity,
+	}
+	init := map[string]any{
+		"name": "agent", "image": e.cfg.RunnerImage, "command": []string{"cp", ImageBinary, AgentPath}, "volumeMounts": agent,
+		"securityContext": containerSecurity,
+	}
+	if len(e.cfg.Resources) > 0 {
+		// the init container too: a ResourceQuota refuses a pod with a container that asks for nothing
+		job["resources"] = e.cfg.Resources
+		init["resources"] = e.cfg.Resources
+	}
 	podSpec := map[string]any{
 		"restartPolicy": "Never", "terminationGracePeriodSeconds": e.StopSeconds,
 		"automountServiceAccountToken": false, "enableServiceLinks": false,
 		"imagePullSecrets": secrets,
 		"volumes":          volumes,
 		"securityContext":  security,
-		"initContainers": []map[string]any{{
-			"name": "agent", "image": e.cfg.RunnerImage, "command": []string{"cp", ImageBinary, AgentPath}, "volumeMounts": agent,
-			"securityContext": containerSecurity,
-		}},
-		"containers": []map[string]any{{
-			"name": "job", "image": spec.Image, "command": []string{AgentPath, "job"}, "env": env,
-			"stdin": true, "stdinOnce": false, "tty": false,
-			"volumeMounts":    mounts,
-			"securityContext": containerSecurity,
-		}},
+		"initContainers":   []map[string]any{init},
+		"containers":       []map[string]any{job},
 	}
-	if sh.node != "" {
-		// a claim only ReadWriteOnce is attached to one node: the Runner's
-		podSpec["affinity"] = map[string]any{"nodeAffinity": map[string]any{"requiredDuringSchedulingIgnoredDuringExecution": map[string]any{
-			"nodeSelectorTerms": []map[string]any{{"matchFields": []map[string]any{{"key": "metadata.name", "operator": "In", "values": []string{sh.node}}}}},
-		}}}
+	if len(e.cfg.NodeSelector) > 0 {
+		podSpec["nodeSelector"] = e.cfg.NodeSelector
+	}
+	if len(e.cfg.Tolerations) > 0 {
+		podSpec["tolerations"] = e.cfg.Tolerations
+	}
+	if e.cfg.PriorityClassName != "" {
+		podSpec["priorityClassName"] = e.cfg.PriorityClassName
+	}
+	if a := affinity(e.cfg.Affinity, sh.node); len(a) > 0 {
+		podSpec["affinity"] = a
 	}
 	return map[string]any{
 		"apiVersion": "v1", "kind": "Pod",
@@ -360,6 +387,55 @@ func (e *Engine) pod(spec engine.Spec, sh *shared) map[string]any {
 		},
 		"spec": podSpec,
 	}
+}
+
+// affinity is a job's pod's affinity: RTE_JOB_AFFINITY's, and when a claim only ReadWriteOnce
+// pins the pod to the Runner's node, that node added to each of its required node terms, which
+// are ORed, so the pin holds whichever term matches.
+//
+// Args:
+//
+//	user: RTE_JOB_AFFINITY's affinity, left unchanged ; nil for none.
+//	node: the Runner's node the pod is pinned to ; empty for none.
+//
+// Returns:
+//
+//	The affinity ; nil for none.
+func affinity(user map[string]any, node string) map[string]any {
+	if node == "" {
+		return user
+	}
+	// a copy: the same affinity is every job's
+	var out map[string]any
+	raw, _ := json.Marshal(user)
+	_ = json.Unmarshal(raw, &out)
+	if out == nil {
+		out = map[string]any{}
+	}
+	nodeAffinity, _ := out["nodeAffinity"].(map[string]any)
+	if nodeAffinity == nil {
+		nodeAffinity = map[string]any{}
+		out["nodeAffinity"] = nodeAffinity
+	}
+	required, _ := nodeAffinity["requiredDuringSchedulingIgnoredDuringExecution"].(map[string]any)
+	if required == nil {
+		required = map[string]any{}
+		nodeAffinity["requiredDuringSchedulingIgnoredDuringExecution"] = required
+	}
+	terms, _ := required["nodeSelectorTerms"].([]any)
+	if len(terms) == 0 {
+		terms = []any{map[string]any{}}
+	}
+	pin := map[string]any{"key": "metadata.name", "operator": "In", "values": []string{node}}
+	for _, t := range terms {
+		// a term that is no object is left for the API to refuse
+		if term, ok := t.(map[string]any); ok {
+			fields, _ := term["matchFields"].([]any)
+			term["matchFields"] = append(fields, pin)
+		}
+	}
+	required["nodeSelectorTerms"] = terms
+	return out
 }
 
 // ─── the Runner's pod's volumes in the jobs (RTE_JOB_MOUNTS) ─────────────────
@@ -567,9 +643,36 @@ type podInfo struct {
 	Status struct {
 		Phase                 string            `json:"phase"`
 		Reason                string            `json:"reason"`
+		Conditions            []podCondition    `json:"conditions"`
 		InitContainerStatuses []containerStatus `json:"initContainerStatuses"`
 		ContainerStatuses     []containerStatus `json:"containerStatuses"`
 	} `json:"status"`
+}
+
+// podCondition is a condition of a pod, such as PodScheduled.
+type podCondition struct {
+	Type    string `json:"type"`
+	Status  string `json:"status"`
+	Reason  string `json:"reason"`
+	Message string `json:"message"`
+}
+
+// unscheduled is why the scheduler places a pod nowhere, after ": " ; empty when it does.
+//
+// Args:
+//
+//	p: the pod.
+//
+// Returns:
+//
+//	The scheduler's reason and message ; empty for none.
+func unscheduled(p podInfo) string {
+	for _, c := range p.Status.Conditions {
+		if c.Type == "PodScheduled" && c.Status == "False" {
+			return fmt.Sprintf(": %s: %s", c.Reason, c.Message)
+		}
+	}
+	return ""
 }
 
 // containerStatus is a container's state in a pod.
@@ -616,7 +719,8 @@ func (e *Engine) get(ctx context.Context, name string) (podInfo, error) {
 //
 // Errors:
 //
-//	When it ended first, is stuck (an image it cannot pull), or takes longer than startTimeout.
+//	When it ended first, is stuck (an image it cannot pull), or takes longer than startTimeout,
+//	the scheduler's reason included when it placed the pod nowhere.
 func (e *Engine) waitRunning(ctx context.Context, name string) error {
 	deadline := time.Now().Add(startTimeout)
 	for {
@@ -639,7 +743,8 @@ func (e *Engine) waitRunning(ctx context.Context, name string) error {
 			return fmt.Errorf("it ended before its job came (%s %s)", p.Status.Phase, p.Status.Reason)
 		}
 		if time.Now().After(deadline) {
-			return fmt.Errorf("it did not start in %s", startTimeout)
+			// a selector, affinity or taint no node meets: the scheduler says which
+			return fmt.Errorf("it did not start in %s%s", startTimeout, unscheduled(p))
 		}
 		time.Sleep(pollEvery)
 	}

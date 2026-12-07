@@ -141,11 +141,26 @@ func newEngine(binary string) (engine.Engine, string, error) {
 	for _, m := range mounts {
 		cfg.Mounts = append(cfg.Mounts, kubernetes.Mount{Source: m.Host, Target: m.Container, Write: m.Write})
 	}
+	placeJobs(&cfg)
 	eng, err := kubernetes.New(cfg)
 	if err != nil {
 		return nil, "", err
 	}
 	return eng, cfg.API + ", namespace " + cfg.Namespace, nil
+}
+
+// placeJobs sets where the jobs' pods run and what their containers ask for (RTE_JOB_*).
+//
+// Args:
+//
+//	cfg: the kubernetes engine's settings.
+func placeJobs(cfg *kubernetes.Config) {
+	// checked by Problems before the Runner starts
+	cfg.NodeSelector, _ = settings.JobNodeSelector()
+	cfg.Tolerations, _ = settings.JobTolerations()
+	cfg.Affinity, _ = settings.JobAffinity()
+	cfg.Resources, _ = settings.JobResources()
+	cfg.PriorityClassName = settings.JobPriorityClassName()
 }
 
 // health is the image's HEALTHCHECK: healthy when its port takes a connection.
