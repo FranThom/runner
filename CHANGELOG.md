@@ -5,6 +5,10 @@ The changes made to the Runner between two releases wait under Unreleased and go
 
 ## Unreleased
 
+## 7.10.0
+
+The RTE Runner of [AnsibleForms 7.10.0](https://github.com/ansibleforms/ansibleforms/releases/tag/7.10.0).
+
 ### Added
 
 - **A repository's folder:** a repository's own checkout is read from the folder the controller names as its root
