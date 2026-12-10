@@ -478,6 +478,10 @@ type fakeEngine struct {
 	removed    []string
 	stops      []string
 	startErr   error
+	// startWaits makes a start wait for its context to end, as a pod pending does ; gate holds a
+	// start until it is closed, deaf to its context, as one past its waits is
+	startWaits bool
+	gate       chan struct{}
 	stopErr    error
 	logsErrs   int
 	listed     []engine.Found
@@ -502,12 +506,19 @@ func (e *fakeEngine) set(change func()) {
 	change()
 }
 
-func (e *fakeEngine) Start(_ context.Context, spec engine.Spec, stdin io.Reader) (string, error) {
+func (e *fakeEngine) Start(ctx context.Context, spec engine.Spec, stdin io.Reader) (string, error) {
 	e.mu.Lock()
-	startErr := e.startErr
+	startErr, startWaits, gate := e.startErr, e.startWaits, e.gate
 	e.mu.Unlock()
 	if startErr != nil {
 		return "", startErr
+	}
+	if startWaits {
+		<-ctx.Done()
+		return "", ctx.Err()
+	}
+	if gate != nil {
+		<-gate
 	}
 	dir, _ := os.MkdirTemp("", "fake_container_")
 	h, err := jobstream.ReadJob(stdin, dir)
@@ -637,8 +648,9 @@ func waitGone(r *Runner, id int64) {
 }
 
 // TestRunJob checks a job run in a container: its local folders and its secrets streamed in, its
-// lines relayed as its items (its host added to started), a cancel that came first stopping the
-// container, the container removed ; the job let go once ended and acked.
+// lines relayed as its items (its host added to started), a cancel while it starts stopping the
+// container once started, the container removed ; the job let go once ended and acked ; a
+// cancel that came first ending a job before any container.
 func TestRunJob(t *testing.T) {
 	env(t)
 	t.Setenv("RTE_FILES", "local")
@@ -657,10 +669,11 @@ func TestRunJob(t *testing.T) {
 		w.Write(map[string]any{"kind": "output", "record": map[string]any{"output": string(data) + " " + string(c.header.Secrets), "order": 8}})
 		w.Write(map[string]any{"kind": "end", "order": 9, "stream": "stderr", "status": "aborted"})
 	})
+	gate := make(chan struct{})
+	eng.gate = gate
 	r, c, conn, _ := connected(t)
 	r.SetEngine(eng)
 	send(t, conn, socket.Message{"t": "welcome"})
-	send(t, conn, socket.Message{"t": "cancel", "jobId": 31})
 	send(t, conn, socket.Message{"t": "run", "jobId": 31, "contract": socket.SocketContract,
 		"sealed": sealed(t, 31, map[string]any{"ansible": map[string]any{"user": "u"}}),
 		"job":    map[string]any{"extravars": `{"__playbook__":"site.yml"}`, "lastOrder": 7},
@@ -668,6 +681,14 @@ func TestRunJob(t *testing.T) {
 	if m := c.next(t, "claimed"); m["jobId"] != 31.0 {
 		t.Errorf("claimed %v", m)
 	}
+	for func() bool { r.mu.Lock(); defer r.mu.Unlock(); return r.jobs[31].stopStart == nil }() {
+		time.Sleep(5 * time.Millisecond)
+	}
+	send(t, conn, socket.Message{"t": "cancel", "jobId": 31})
+	for func() bool { r.mu.Lock(); defer r.mu.Unlock(); return !r.jobs[31].abort }() {
+		time.Sleep(5 * time.Millisecond)
+	}
+	close(gate)
 	started := c.next(t, "item")["item"].(map[string]any)
 	out := c.next(t, "item")["item"].(map[string]any)
 	end := c.next(t, "item")["item"].(map[string]any)
@@ -686,11 +707,24 @@ func TestRunJob(t *testing.T) {
 	}
 	send(t, conn, socket.Message{"t": "ack", "jobId": 31, "seq": 3})
 	waitGone(r, 31)
+	// a cancel that came first: aborted, no container started
+	send(t, conn, socket.Message{"t": "cancel", "jobId": 32})
+	send(t, conn, socket.Message{"t": "run", "jobId": 32, "contract": socket.SocketContract, "sealed": sealed(t, 32, map[string]any{}),
+		"job": map[string]any{"lastOrder": 7}})
+	c.next(t, "claimed")
+	if end := c.next(t, "item")["item"].(map[string]any); end["status"] != "aborted" || end["order"] != 8.0 || end["message"] != "Playbook was aborted by the operator" {
+		t.Errorf("cancelled first: %v", end)
+	}
+	eng.mu.Lock()
+	if eng.n != 1 {
+		t.Errorf("cancelled first: %d containers started, want 1", eng.n)
+	}
+	eng.mu.Unlock()
 }
 
 // TestRunJobContainer checks a container's ends and drops: logs read again after a drop and while
 // it runs, a container that ends without the job's end, one that cannot start, no engine at all,
-// a cancel while it runs stopping it.
+// a cancel while it runs stopping it, a cancel while it starts ending its start.
 func TestRunJobContainer(t *testing.T) {
 	env(t)
 	t.Setenv("RTE_FILES", "local")
@@ -751,6 +785,17 @@ func TestRunJobContainer(t *testing.T) {
 	if m := end(54)["message"].(string); !strings.Contains(m, "could not start: no such image") {
 		t.Errorf("cannot start: %s", m)
 	}
+	// a cancel while its start waits: the start ended, the job aborted
+	eng.set(func() { eng.startErr, eng.startWaits = nil, true })
+	run(58)
+	for func() bool { r.mu.Lock(); defer r.mu.Unlock(); return r.jobs[58] == nil || r.jobs[58].stopStart == nil }() {
+		time.Sleep(5 * time.Millisecond)
+	}
+	send(t, conn, socket.Message{"t": "cancel", "jobId": 58})
+	if item := end(58); item["status"] != "aborted" || item["message"] != "Playbook was aborted by the operator" {
+		t.Errorf("cancelled while it starts: %v", item)
+	}
+	eng.set(func() { eng.startErr, eng.startWaits = errors.New("no such image"), false })
 	t.Setenv("RTE_FILES", "transfer")
 	run(55)
 	send(t, conn, socket.Message{"t": "run", "jobId": 56, "contract": socket.SocketContract, "sealed": sealed(t, 56, map[string]any{}), "paths": map[string]any{"playbookRepo": "../x"}})

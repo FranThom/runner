@@ -149,7 +149,8 @@ func newEngine(binary string) (engine.Engine, string, error) {
 	return eng, cfg.API + ", namespace " + cfg.Namespace, nil
 }
 
-// placeJobs sets where the jobs' pods run and what their containers ask for (RTE_JOB_*).
+// placeJobs sets where the jobs' pods run, what their containers ask for and how long their
+// attach is tried again (RTE_JOB_*).
 //
 // Args:
 //
@@ -161,6 +162,8 @@ func placeJobs(cfg *kubernetes.Config) {
 	cfg.Affinity, _ = settings.JobAffinity()
 	cfg.Resources, _ = settings.JobResources()
 	cfg.PriorityClassName = settings.JobPriorityClassName()
+	cfg.AttachRetry, _ = settings.JobAttachRetry()
+	cfg.AttachBackoffMax, _ = settings.JobAttachBackoffMax()
 }
 
 // health is the image's HEALTHCHECK: healthy when its port takes a connection.

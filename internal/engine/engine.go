@@ -48,7 +48,8 @@ type Found struct {
 // Engine starts and follows the jobs' containers.
 type Engine interface {
 	// Start starts a job's container, the job written on its stdin, and the Runner's binary its
-	// entrypoint (ansibleforms-rte-runner job).
+	// entrypoint (ansibleforms-rte-runner job). ctx ending stops a start that waits, its
+	// container removed ; it is cancelled once Start returned, so nothing may keep it.
 	Start(ctx context.Context, spec Spec, stdin io.Reader) (string, error)
 	// Send hands a running container's job a control line (jobstream.ControlLine: a pause, a
 	// resume): on its stdin after the job (Kubernetes), or by an exec of the Runner's control

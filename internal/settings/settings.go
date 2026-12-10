@@ -14,6 +14,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/ansibleforms/runner/internal/version"
 )
@@ -547,6 +548,62 @@ func JobTolerations() ([]map[string]any, error) {
 	return v, nil
 }
 
+// jobSeconds reads a setting of the jobs' pods that is a whole number of seconds.
+//
+// Args:
+//
+//	name: its variable.
+//	def: its default, in seconds.
+//	low, high: the seconds it may be.
+//
+// Returns:
+//
+//	The duration ; its default when it is not set.
+//
+// Errors:
+//
+//	When it is not a whole number from low to high.
+func jobSeconds(name string, def, low, high int) (time.Duration, error) {
+	raw := strings.TrimSpace(os.Getenv(name))
+	if raw == "" {
+		return time.Duration(def) * time.Second, nil
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < low || n > high {
+		return 0, fmt.Errorf("%s=%q is not a whole number from %d to %d", name, raw, low, high)
+	}
+	return time.Duration(n) * time.Second, nil
+}
+
+// JobAttachRetry is how long the attach of a job's pod is tried again while the API answers
+// 5xx, as it does on a node just added until its kubelet's serving certificate is approved
+// (RTE_JOB_ATTACH_RETRY_SECONDS, 0 to 3600, 0 for no retry).
+//
+// Returns:
+//
+//	The duration ; 2 minutes by default.
+//
+// Errors:
+//
+//	When it is not a whole number of seconds from 0 to 3600.
+func JobAttachRetry() (time.Duration, error) {
+	return jobSeconds("RTE_JOB_ATTACH_RETRY_SECONDS", 120, 0, 3600)
+}
+
+// JobAttachBackoffMax is the longest wait between two tries of an attach, the wait starting at a
+// second and doubled (RTE_JOB_ATTACH_BACKOFF_SECONDS, 1 to 60).
+//
+// Returns:
+//
+//	The duration ; 2 seconds by default.
+//
+// Errors:
+//
+//	When it is not a whole number of seconds from 1 to 60.
+func JobAttachBackoffMax() (time.Duration, error) {
+	return jobSeconds("RTE_JOB_ATTACH_BACKOFF_SECONDS", 2, 1, 60)
+}
+
 // JobAffinity is the affinity of the jobs' pods (RTE_JOB_AFFINITY, a JSON object). A claim only
 // ReadWriteOnce still pins them to the Runner's node.
 //
@@ -778,7 +835,9 @@ func Problems() []string {
 		_, errTolerations := JobTolerations()
 		_, errAffinity := JobAffinity()
 		_, errResources := JobResources()
-		for _, err := range []error{errSelector, errTolerations, errAffinity, errResources} {
+		_, errAttach := JobAttachRetry()
+		_, errBackoff := JobAttachBackoffMax()
+		for _, err := range []error{errSelector, errTolerations, errAffinity, errResources, errAttach, errBackoff} {
 			if err != nil {
 				problems = append(problems, err.Error())
 			}

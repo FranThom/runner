@@ -55,6 +55,8 @@ type host struct {
 	auths map[string]string
 	// execs are the commands of the execs made, by their id
 	execs map[string][]any
+	// onCreate is called as a container is created
+	onCreate func()
 }
 
 // newHost starts a fake host.
@@ -146,6 +148,9 @@ func (h *host) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		bx := &box{}
 		_ = json.NewDecoder(r.Body).Decode(&bx.create)
 		h.boxes[id] = bx
+		if h.onCreate != nil {
+			h.onCreate()
+		}
 		fmt.Fprintf(w, `{"Id":%q}`, id)
 	case strings.HasPrefix(path, "/exec/"):
 		id, what, _ := strings.Cut(strings.TrimPrefix(path, "/exec/"), "/")
@@ -394,6 +399,21 @@ func TestStartFails(t *testing.T) {
 	if _, err := e.Start(ctx, engine.Spec{Image: "rte:1"}, strings.NewReader("")); err == nil || !strings.Contains(err.Error(), "no such file") {
 		t.Errorf("a host gone before the attach: %v", err)
 	}
+	// cancelled while it is created: the container still known, and removed
+	h = newHost(t)
+	e = engineOn(t, h)
+	h.images["rte:1"] = true
+	cctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	h.onCreate = cancel
+	if _, err := e.Start(cctx, engine.Spec{Image: "rte:1"}, strings.NewReader("")); err == nil || !strings.Contains(err.Error(), "context canceled") {
+		t.Errorf("cancelled while created: %v", err)
+	}
+	h.mu.Lock()
+	if len(h.boxes) != 0 || h.n != 1 {
+		t.Errorf("cancelled while created: containers left %v, %d created", h.boxes, h.n)
+	}
+	h.mu.Unlock()
 }
 
 // TestLogs checks a container's stdout read out of the host's frames: its stderr skipped, a frame
@@ -541,5 +561,29 @@ func TestResolve(t *testing.T) {
 	_ = os.WriteFile(mountinfo, []byte("1 2 8:48 /var/lib/docker/containers/"+id+"/hostname /etc/hostname rw - ext4 /dev/sdd rw\n"), 0o644)
 	if got := e.resolve(ctx, binds); strings.Join(got, ",") != want {
 		t.Errorf("by its mounts: %v", got)
+	}
+	// a first start cancelled: the binds resolved still, for the next ones
+	e = engineOn(t, h)
+	e.Binds = binds
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := e.Start(cancelled, engine.Spec{Image: "rte:1"}, strings.NewReader("")); err == nil {
+		t.Error("a start cancelled: started")
+	}
+	h.mu.Lock()
+	h.images["rte:1"] = true
+	h.mu.Unlock()
+	id, err := e.Start(ctx, engine.Spec{Image: "rte:1"}, strings.NewReader(""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	got := []string{}
+	for _, b := range h.boxes[id].create["HostConfig"].(map[string]any)["Binds"].([]any) {
+		got = append(got, b.(string))
+	}
+	if strings.Join(got, ",") != want {
+		t.Errorf("after a start cancelled: %v", got)
 	}
 }

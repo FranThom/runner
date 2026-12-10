@@ -56,6 +56,7 @@ The Runner's reference lives on [ansibleforms.com](https://ansibleforms.com), wi
 | [Kubernetes](https://ansibleforms.com/rte/runner/kubernetes.html) | A pod per job, its Role ([deploy/kubernetes-rbac.yaml](deploy/kubernetes-rbac.yaml)) and its pod |
 | [The Runner's volumes](https://ansibleforms.com/rte/runner/kubernetes.html#the-runners-volumes-in-the-jobs) | `RTE_JOB_MOUNTS` on Kubernetes: claims, secrets and configMaps |
 | [Placing the jobs' pods](https://ansibleforms.com/rte/runner/kubernetes.html#placing-the-jobs-pods) | `RTE_JOB_*` on Kubernetes: nodeSelector, tolerations, affinity, priority class and resources |
+| [A job on a node just added](https://ansibleforms.com/rte/runner/kubernetes.html#a-job-on-a-node-just-added) | `RTE_JOB_ATTACH_*` on Kubernetes: retrying the attach while a new node's kubelet certificate waits for approval |
 | [Settings](https://ansibleforms.com/rte/runner/settings.html) | Every environment variable it reads, and its default |
 
 ## Contributing

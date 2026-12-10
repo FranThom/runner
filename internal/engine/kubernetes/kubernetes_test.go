@@ -1,6 +1,7 @@
 package kubernetes
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"encoding/pem"
@@ -20,6 +21,7 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/ansibleforms/runner/internal/engine"
+	"github.com/ansibleforms/runner/internal/logger"
 )
 
 // ─── a fake API server ────────────────────────────────────────────────────────
@@ -46,7 +48,9 @@ type api struct {
 	statuses []string
 	// fail makes a call fail: its "METHOD /path" prefix, and its status and body
 	fail map[string][2]string
-	logs string
+	// failTimes makes a fail of the same prefix last that many calls only, then lets them through
+	failTimes map[string]int
+	logs      string
 	// closeAttach closes the attach socket at once, and tells it closed
 	closeAttach chan struct{}
 	// dropToken removes the token file once a pod runs
@@ -56,6 +60,8 @@ type api struct {
 	raw map[string]string
 	// calls counts the calls, by their "METHOD /path"
 	calls map[string]int
+	// onCreate is called as a pod is created
+	onCreate func()
 }
 
 const running = `{"phase":"Running","initContainerStatuses":[{"name":"agent","state":{"terminated":{"exitCode":0}}}],"containerStatuses":[{"name":"job","state":{"running":{}}}]}`
@@ -64,7 +70,7 @@ const running = `{"phase":"Running","initContainerStatuses":[{"name":"agent","st
 func newAPI(t *testing.T) *api {
 	t.Helper()
 	a := &api{pods: map[string]*fakePod{}, token: "tok", protocol: "v5.channel.k8s.io", statuses: []string{`{"phase":"Pending"}`, running}, fail: map[string][2]string{},
-		raw: map[string]string{}, calls: map[string]int{}}
+		failTimes: map[string]int{}, raw: map[string]string{}, calls: map[string]int{}}
 	a.srv = httptest.NewTLSServer(a)
 	t.Cleanup(a.srv.Close)
 	return a
@@ -103,6 +109,13 @@ func (a *api) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	for prefix, f := range a.fail {
 		if strings.HasPrefix(call, prefix) {
+			if left, ok := a.failTimes[prefix]; ok {
+				a.failTimes[prefix] = left - 1
+				if left <= 1 {
+					delete(a.fail, prefix)
+					delete(a.failTimes, prefix)
+				}
+			}
 			a.mu.Unlock()
 			w.WriteHeader(map[string]int{"403": 403, "404": 404, "409": 409, "500": 500}[f[0]])
 			fmt.Fprint(w, f[1])
@@ -125,6 +138,9 @@ func (a *api) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		a.n++
 		name := fmt.Sprintf("%sx%d", meta["generateName"], a.n)
 		a.pods[name] = &fakePod{spec: pod["spec"].(map[string]any), labels: meta["labels"].(map[string]any), statuses: a.statuses}
+		if a.onCreate != nil {
+			a.onCreate()
+		}
 		fmt.Fprintf(w, `{"metadata":{"name":%q}}`, name)
 	case call == "GET ":
 		var items []string
@@ -390,6 +406,244 @@ func TestStartFails(t *testing.T) {
 type readerFunc func([]byte) (int, error)
 
 func (f readerFunc) Read(p []byte) (int, error) { return f(p) }
+
+// attachCalls counts the attaches of the first pod a fake API made.
+func attachCalls(a *api) int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.calls["GET /af-job-0-x1/attach"]
+}
+
+// retrying makes an engine on a new fake API whose attach is tried again for retry, at most
+// backoff apart.
+func retrying(t *testing.T, retry, backoff time.Duration) (*api, *Engine) {
+	t.Helper()
+	a := newAPI(t)
+	e := engineOn(t, a)
+	e.cfg.AttachRetry, e.cfg.AttachBackoffMax = retry, backoff
+	return a, e
+}
+
+// TestAttachRetried checks an attach the API answers 5xx, as it does while a new node's kubelet
+// has no serving certificate yet: tried again until it opens, the job sent whole ; given up after
+// AttachRetry, a last try at its end, or once the job container ended, the pod removed ; a
+// refusal (4xx) not tried again ; 0 a single try ; a control tried again too.
+func TestAttachRetried(t *testing.T) {
+	wasPoll, wasFirst := pollEvery, attachFirstWait
+	pollEvery, attachFirstWait = time.Millisecond, time.Millisecond
+	defer func() { pollEvery, attachFirstWait = wasPoll, wasFirst }()
+	attach := "GET /af-job-0-x1/attach"
+	job := strings.Repeat("the job ", 10000)
+
+	// answered 500 twice, then opened: the whole job written on the third, the first try again
+	// and the attach logged
+	a, e := retrying(t, time.Minute, 4*time.Millisecond)
+	a.fail[attach], a.failTimes[attach] = [2]string{"500", "tls: internal error"}, 2
+	var logged bytes.Buffer
+	logger.Redirect(&logged)
+	name, err := e.Start(context.Background(), engine.Spec{Image: "rte:1"}, strings.NewReader(job))
+	logger.Redirect(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if l := logged.String(); strings.Count(l, "\n") != 2 ||
+		!strings.Contains(l, "the attach of pod af-job-0-x1 failed (failed to WebSocket dial: expected handshake response status code 101 but got 500: tls: internal error): tried again for up to 1m0s") ||
+		!strings.Contains(l, "pod af-job-0-x1 attached after 3 tries in ") {
+		t.Errorf("after 500s, logged: %s", l)
+	}
+	_, p := a.pod()
+	a.mu.Lock()
+	if string(p.stdin) != job {
+		t.Errorf("after 500s: stdin %d bytes, want %d", len(p.stdin), len(job))
+	}
+	a.mu.Unlock()
+	if n := attachCalls(a); n != 3 {
+		t.Errorf("after 500s: %d attaches, want 3", n)
+	}
+
+	// a control (pause, resume) answered 500 once, then written
+	a.fail["GET /"+name+"/attach"], a.failTimes["GET /"+name+"/attach"] = [2]string{"500", "tls: internal error"}, 1
+	if err := e.Send(context.Background(), name, []byte("pause\n")); err != nil {
+		t.Fatal(err)
+	}
+	a.mu.Lock()
+	if !strings.HasSuffix(string(p.stdin), job+"pause\n") {
+		t.Errorf("a control after a 500: no control after the job")
+	}
+	a.mu.Unlock()
+	if n := attachCalls(a); n != 5 {
+		t.Errorf("a control after a 500: %d attaches, want 5", n)
+	}
+
+	// still 500 after AttachRetry: given up, the pod removed
+	a, e = retrying(t, 500*time.Millisecond, 4*time.Millisecond)
+	a.fail[attach] = [2]string{"500", "tls: internal error"}
+	if _, err := e.Start(context.Background(), engine.Spec{Image: "rte:1"}, strings.NewReader(job)); err == nil || !strings.Contains(err.Error(), "stdin cannot be attached") ||
+		!strings.Contains(err.Error(), "got 500: tls: internal error (tried ") {
+		t.Errorf("always 500: %v", err)
+	}
+	if n := attachCalls(a); n < 2 {
+		t.Errorf("always 500: %d attaches, want it tried again", n)
+	}
+	if n, _ := a.pod(); n != "" {
+		t.Errorf("always 500: pod %s left", n)
+	}
+
+	// a backoff longer than what is left: the last wait shortened, a last try at the deadline
+	attachFirstWait = 100 * time.Millisecond
+	a, e = retrying(t, 500*time.Millisecond, time.Second)
+	a.fail[attach] = [2]string{"500", "tls: internal error"}
+	start := time.Now()
+	if _, err := e.Start(context.Background(), engine.Spec{Image: "rte:1"}, strings.NewReader(job)); err == nil || !strings.Contains(err.Error(), "(tried ") {
+		t.Errorf("a long backoff: %v", err)
+	}
+	if took := time.Since(start); took < 500*time.Millisecond || took > 5*time.Second {
+		t.Errorf("a long backoff: took %s, want its 500ms", took)
+	}
+	attachFirstWait = time.Millisecond
+
+	// the job container ended while its attach is tried again: given up at once, the pod removed
+	a, e = retrying(t, time.Minute, 4*time.Millisecond)
+	a.statuses = []string{`{"phase":"Pending"}`, running,
+		`{"phase":"Running","containerStatuses":[{"name":"job","state":{"terminated":{"exitCode":1,"reason":"Error"}}}]}`}
+	a.fail[attach] = [2]string{"500", "tls: internal error"}
+	start = time.Now()
+	if _, err := e.Start(context.Background(), engine.Spec{Image: "rte:1"}, strings.NewReader(job)); err == nil || !strings.Contains(err.Error(), "its job container ended (status 1, Error)") {
+		t.Errorf("a job ended: %v", err)
+	}
+	if took := time.Since(start); took > 5*time.Second {
+		t.Errorf("a job ended: took %s", took)
+	}
+	if n := attachCalls(a); n != 1 {
+		t.Errorf("a job ended: %d attaches, want 1", n)
+	}
+	if n, _ := a.pod(); n != "" {
+		t.Errorf("a job ended: pod %s left", n)
+	}
+
+	// the pod ended (evicted) with no retry left: its end said, not the API's 500
+	a, e = retrying(t, 0, 4*time.Millisecond)
+	a.statuses = []string{`{"phase":"Pending"}`, running, `{"phase":"Failed","reason":"Evicted"}`}
+	a.fail[attach] = [2]string{"500", "tls: internal error"}
+	if _, err := e.Start(context.Background(), engine.Spec{Image: "rte:1"}, strings.NewReader(job)); err == nil || !strings.Contains(err.Error(), "it ended (Failed Evicted)") {
+		t.Errorf("a pod ended: %v", err)
+	}
+	if n := attachCalls(a); n != 1 {
+		t.Errorf("a pod ended: %d attaches, want 1", n)
+	}
+
+	// the pod unreadable between two tries: tried again until AttachRetry, the attach's error said
+	a, e = retrying(t, 500*time.Millisecond, 4*time.Millisecond)
+	a.statuses = []string{`{"phase":"Pending"}`, running, `"unreadable"`}
+	a.fail[attach] = [2]string{"500", "tls: internal error"}
+	if _, err := e.Start(context.Background(), engine.Spec{Image: "rte:1"}, strings.NewReader(job)); err == nil || !strings.Contains(err.Error(), "stdin cannot be attached") || !strings.Contains(err.Error(), "500") {
+		t.Errorf("a pod unreadable: %v", err)
+	}
+	if n := attachCalls(a); n < 2 {
+		t.Errorf("a pod unreadable: %d attaches, want it tried again", n)
+	}
+
+	// refused (403): not tried again
+	a, e = retrying(t, time.Minute, 4*time.Millisecond)
+	a.fail[attach] = [2]string{"403", `{"kind":"Status","message":"pods \"af-job-0-x1\" is forbidden"}`}
+	if _, err := e.Start(context.Background(), engine.Spec{Image: "rte:1"}, strings.NewReader(job)); err == nil || !strings.HasSuffix(err.Error(), `got 403: pods "af-job-0-x1" is forbidden`) {
+		t.Errorf("a 403: %v", err)
+	}
+	if n := attachCalls(a); n != 1 {
+		t.Errorf("a 403: %d attaches, want 1", n)
+	}
+
+	// 0 (RTE_JOB_ATTACH_RETRY_SECONDS=0): a single try, nothing logged
+	a, e = retrying(t, 0, 4*time.Millisecond)
+	a.fail[attach] = [2]string{"500", "tls: internal error"}
+	logged.Reset()
+	logger.Redirect(&logged)
+	_, err = e.Start(context.Background(), engine.Spec{Image: "rte:1"}, strings.NewReader(job))
+	logger.Redirect(nil)
+	if err == nil || !strings.HasSuffix(err.Error(), "got 500: tls: internal error") {
+		t.Errorf("no retry: %v", err)
+	}
+	if n := attachCalls(a); n != 1 || logged.Len() != 0 {
+		t.Errorf("no retry: %d attaches, want 1 ; logged %s", n, logged.String())
+	}
+}
+
+// cancelWhen cancels once cond holds ; stop ends its watch first when the test is over.
+func cancelWhen(cond func() bool, cancel context.CancelFunc) (stop func()) {
+	done := make(chan struct{})
+	go func() {
+		for !cond() {
+			select {
+			case <-done:
+				return
+			case <-time.After(time.Millisecond):
+			}
+		}
+		cancel()
+	}()
+	return func() { close(done) }
+}
+
+// TestAttachCancelled checks a job's start cancelled while its attach waits to be tried again,
+// while its pod is pending, or while it is created: it ends at once, the pod removed.
+func TestAttachCancelled(t *testing.T) {
+	wasPoll, wasFirst := pollEvery, attachFirstWait
+	pollEvery, attachFirstWait = time.Millisecond, time.Millisecond
+	defer func() { pollEvery, attachFirstWait = wasPoll, wasFirst }()
+	a, e := retrying(t, time.Minute, time.Minute)
+	a.fail["GET /af-job-0-x1/attach"] = [2]string{"500", "tls: internal error"}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	// cancelled once the attach was tried a few times, in a wait between two tries
+	stop := cancelWhen(func() bool { return attachCalls(a) >= 3 }, cancel)
+	start := time.Now()
+	_, err := e.Start(ctx, engine.Spec{Image: "rte:1"}, strings.NewReader("job"))
+	stop()
+	if err == nil || !strings.Contains(err.Error(), "stdin cannot be attached") || !strings.Contains(err.Error(), "context canceled") {
+		t.Errorf("cancelled: %v", err)
+	}
+	if took := time.Since(start); took > 5*time.Second {
+		t.Errorf("cancelled: took %s", took)
+	}
+	if n, _ := a.pod(); n != "" {
+		t.Errorf("cancelled: pod %s left", n)
+	}
+
+	// cancelled while its pod is pending: it ends at once, not at the next look, the pod removed
+	pollEvery = time.Minute
+	a, e = retrying(t, time.Minute, time.Minute)
+	a.statuses = []string{`{"phase":"Pending"}`}
+	ctx, cancel = context.WithCancel(context.Background())
+	defer cancel()
+	stop = cancelWhen(func() bool { a.mu.Lock(); defer a.mu.Unlock(); return a.calls["GET /af-job-0-x1"] >= 1 }, cancel)
+	start = time.Now()
+	_, err = e.Start(ctx, engine.Spec{Image: "rte:1"}, strings.NewReader("job"))
+	stop()
+	if err == nil || !strings.Contains(err.Error(), "context canceled") {
+		t.Errorf("cancelled pending: %v", err)
+	}
+	if took := time.Since(start); took > 5*time.Second {
+		t.Errorf("cancelled pending: took %s", took)
+	}
+	if n, _ := a.pod(); n != "" {
+		t.Errorf("cancelled pending: pod %s left", n)
+	}
+
+	// cancelled while its pod is created: the pod still known, and removed
+	a, e = retrying(t, time.Minute, time.Minute)
+	ctx, cancel = context.WithCancel(context.Background())
+	defer cancel()
+	a.onCreate = cancel
+	if _, err := e.Start(ctx, engine.Spec{Image: "rte:1"}, strings.NewReader("job")); err == nil || !strings.HasPrefix(err.Error(), "the job's pod af-job-0-x1: ") ||
+		!strings.Contains(err.Error(), "context canceled") {
+		t.Errorf("cancelled while created: %v", err)
+	}
+	a.mu.Lock()
+	if len(a.pods) != 0 || a.calls["POST "] != 1 {
+		t.Errorf("cancelled while created: pods %v left, %d created", a.pods, a.calls["POST "])
+	}
+	a.mu.Unlock()
+}
 
 // TestCalls checks the calls that do not reach or are refused: an address that is none, an API
 // gone, no token, and a refusal that is no Status.

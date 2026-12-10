@@ -13,6 +13,9 @@
 // RTE_JOB_RESOURCES place each job's pod and size its containers, the agent's included ; a claim's
 // pin is added to each required node term of the affinity.
 //
+// RTE_JOB_ATTACH_RETRY_SECONDS and RTE_JOB_ATTACH_BACKOFF_SECONDS try again an attach the API
+// answers 5xx, as on a node just added until its kubelet's serving certificate is approved.
+//
 // The Runner's service account needs a Role on pods (create, get, list, patch, delete), pods/log
 // (get), pods/attach (create, get) and persistentvolumeclaims (get): deploy/kubernetes-rbac.yaml.
 package kubernetes
@@ -42,6 +45,7 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/ansibleforms/runner/internal/engine"
+	"github.com/ansibleforms/runner/internal/logger"
 )
 
 // Where a job's pod keeps the Runner's binary, and the binary in the Runner's image.
@@ -57,10 +61,12 @@ const (
 	LabelRunner = "ansibleforms.runner"
 )
 
-// What the tests replace: how often a pod starting is looked at, and how long it may take.
+// What the tests replace: how often a pod starting is looked at, how long it may take, and the
+// first wait before an attach is tried again.
 var (
-	pollEvery    = time.Second
-	startTimeout = 10 * time.Minute
+	pollEvery       = time.Second
+	startTimeout    = 10 * time.Minute
+	attachFirstWait = time.Second
 )
 
 // Config is how the Runner reaches the cluster, and what its pods are.
@@ -95,6 +101,12 @@ type Config struct {
 	PriorityClassName string
 	// Resources are the requests and limits of a job's containers (RTE_JOB_RESOURCES).
 	Resources map[string]any
+	// AttachRetry is how long an attach the API answers 5xx is tried again
+	// (RTE_JOB_ATTACH_RETRY_SECONDS) ; zero for a single try.
+	AttachRetry time.Duration
+	// AttachBackoffMax is the longest wait between two tries of an attach
+	// (RTE_JOB_ATTACH_BACKOFF_SECONDS).
+	AttachBackoffMax time.Duration
 }
 
 // Mount is a path of the Runner's pod each job's pod gets (RTE_JOB_MOUNTS).
@@ -244,16 +256,21 @@ func (e *Engine) call(ctx context.Context, method, path string, body any, conten
 	}
 	if res.StatusCode >= 300 {
 		defer res.Body.Close()
-		var status struct {
-			Message string `json:"message"`
-		}
-		raw, _ := io.ReadAll(io.LimitReader(res.Body, 64*1024))
-		if json.Unmarshal(raw, &status) != nil || status.Message == "" {
-			status.Message = strings.TrimSpace(string(raw))
-		}
-		return nil, &apiError{status: res.StatusCode, message: status.Message}
+		return nil, &apiError{status: res.StatusCode, message: apiMessage(res.Body)}
 	}
 	return res, nil
+}
+
+// apiMessage is what the API said when it refused: its Status's message, else its text.
+func apiMessage(body io.Reader) string {
+	var status struct {
+		Message string `json:"message"`
+	}
+	raw, _ := io.ReadAll(io.LimitReader(body, 64*1024))
+	if json.Unmarshal(raw, &status) != nil || status.Message == "" {
+		return strings.TrimSpace(string(raw))
+	}
+	return status.Message
 }
 
 // callJSON calls the API, and reads its JSON answer.
@@ -746,7 +763,11 @@ func (e *Engine) waitRunning(ctx context.Context, name string) error {
 			// a selector, affinity or taint no node meets: the scheduler says which
 			return fmt.Errorf("it did not start in %s%s", startTimeout, unscheduled(p))
 		}
-		time.Sleep(pollEvery)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(pollEvery):
+		}
 	}
 }
 
@@ -758,7 +779,8 @@ func (e *Engine) Start(ctx context.Context, spec engine.Spec, stdin io.Reader) (
 		return "", fmt.Errorf("RTE_JOB_MOUNTS: %v", err)
 	}
 	var created podInfo
-	if err := e.callJSON(ctx, http.MethodPost, "/pods", e.pod(spec, sh), "application/json", &created); err != nil {
+	// not cancelled: a pod created must be known, so it can be removed
+	if err := e.callJSON(context.WithoutCancel(ctx), http.MethodPost, "/pods", e.pod(spec, sh), "application/json", &created); err != nil {
 		return "", err
 	}
 	name := created.Metadata.Name
@@ -779,6 +801,103 @@ func (e *Engine) Send(ctx context.Context, name string, data []byte) error {
 	return e.attach(ctx, name, bytes.NewReader(data))
 }
 
+// dial opens a pod's attach websocket. A node just added is Ready before its kubelet's serving
+// certificate is approved, and the API answers 5xx until it is: such an answer is tried again.
+//
+// Args:
+//
+//	ctx: its context.
+//	name: the pod.
+//	target: the attach's address.
+//
+// Returns:
+//
+//	The socket.
+//
+// Errors:
+//
+//	When the token cannot be read, the API refuses the attach (an answer below 500), the job
+//	container ended, the context ends, or the API still answers 5xx after AttachRetry: the
+//	API's message said, and how many tries it took.
+func (e *Engine) dial(ctx context.Context, name, target string) (*websocket.Conn, error) {
+	start := time.Now()
+	deadline := start.Add(e.cfg.AttachRetry)
+	wait := attachFirstWait
+	for tries := 1; ; tries++ {
+		// the token read at each try: it rotates
+		h, err := e.headers()
+		if err != nil {
+			return nil, err
+		}
+		conn, res, err := websocket.Dial(ctx, target, &websocket.DialOptions{HTTPClient: e.client, HTTPHeader: h, Subprotocols: []string{"v5.channel.k8s.io", "v4.channel.k8s.io"}})
+		if err == nil {
+			if tries > 1 {
+				// how long a new node's certificate took, to tune RTE_JOB_ATTACH_RETRY_SECONDS by
+				logger.Notice("Kubernetes: pod %s attached after %d tries in %s", name, tries, time.Since(start).Round(time.Second))
+			}
+			return conn, nil
+		}
+		// the handshake's error gives the status only: the API's message says why
+		why := err.Error()
+		if res != nil && res.Body != nil {
+			if msg := apiMessage(res.Body); msg != "" {
+				why += ": " + msg
+			}
+		}
+		retry := res != nil && res.StatusCode >= 500
+		if retry {
+			// a container that ended is answered 5xx too: say so rather than the API's message
+			if ended := e.jobEnded(ctx, name); ended != "" {
+				return nil, fmt.Errorf("its stdin cannot be attached: %s", ended)
+			}
+		}
+		left := time.Until(deadline)
+		if !retry || left <= 0 {
+			if tries > 1 {
+				why += fmt.Sprintf(" (tried %d times in %s)", tries, time.Since(start).Round(time.Second))
+			}
+			return nil, fmt.Errorf("its stdin cannot be attached: %s", why)
+		}
+		if tries == 1 {
+			// once, so a job slow to start says why
+			logger.Notice("Kubernetes: the attach of pod %s failed (%s): tried again for up to %s", name, why, e.cfg.AttachRetry)
+		}
+		// the last wait shortened: one last try at the deadline
+		select {
+		case <-ctx.Done():
+			return nil, fmt.Errorf("its stdin cannot be attached: %s (%v)", why, ctx.Err())
+		case <-time.After(min(wait, left)):
+		}
+		wait = min(wait*2, e.cfg.AttachBackoffMax)
+	}
+}
+
+// jobEnded says how a pod's job container ended, read once its attach was answered 5xx.
+//
+// Args:
+//
+//	ctx: its context.
+//	name: the pod.
+//
+// Returns:
+//
+//	How it ended ; empty while it runs, or when the pod cannot be read (the next try says why).
+func (e *Engine) jobEnded(ctx context.Context, name string) string {
+	p, err := e.get(ctx, name)
+	if err != nil {
+		return ""
+	}
+	for _, c := range p.Status.ContainerStatuses {
+		if t := c.State.Terminated; c.Name == "job" && t != nil {
+			return fmt.Sprintf("its job container ended (status %d, %s)", t.ExitCode, t.Reason)
+		}
+	}
+	if p.Status.Phase == "Succeeded" || p.Status.Phase == "Failed" {
+		return fmt.Sprintf("it ended (%s %s)", p.Status.Phase, p.Status.Reason)
+	}
+	return ""
+}
+
 // attach writes on a pod's stdin, through the API's attach websocket: each message its channel
 // first (0 for stdin) ; this attach's stdin closed after it (a v5 close, else the socket's end),
 // the pod's own left open (stdinOnce false).
@@ -793,14 +912,10 @@ func (e *Engine) Send(ctx context.Context, name string, data []byte) error {
 //
 //	When it cannot be attached or written.
 func (e *Engine) attach(ctx context.Context, name string, stdin io.Reader) error {
-	h, err := e.headers()
+	target := "ws" + strings.TrimPrefix(e.cfg.API, "http") + "/api/v1/namespaces/" + url.PathEscape(e.cfg.Namespace) + "/pods/" + url.PathEscape(name) + "/attach?container=job&stdin=true"
+	conn, err := e.dial(ctx, name, target)
 	if err != nil {
 		return err
-	}
-	target := "ws" + strings.TrimPrefix(e.cfg.API, "http") + "/api/v1/namespaces/" + url.PathEscape(e.cfg.Namespace) + "/pods/" + url.PathEscape(name) + "/attach?container=job&stdin=true"
-	conn, _, err := websocket.Dial(ctx, target, &websocket.DialOptions{HTTPClient: e.client, HTTPHeader: h, Subprotocols: []string{"v5.channel.k8s.io", "v4.channel.k8s.io"}})
-	if err != nil {
-		return fmt.Errorf("its stdin cannot be attached: %v", err)
 	}
 	defer conn.CloseNow()
 	// what the API says back (its status channel) read, so the socket's closing is heard

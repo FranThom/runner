@@ -5,6 +5,11 @@ The changes made to the Runner between two releases wait under Unreleased and go
 
 ## Unreleased
 
+### Fixed
+
+- **A job on a new node:** an attach the API answers 5xx is tried again (`RTE_JOB_ATTACH_RETRY_SECONDS`, `RTE_JOB_ATTACH_BACKOFF_SECONDS`), on Kubernetes
+- **A job cancelled while it starts:** a cancel ends the start of a job's container at once, its pod or container removed
+
 ## 7.10.0
 
 The RTE Runner of [AnsibleForms 7.10.0](https://github.com/ansibleforms/ansibleforms/releases/tag/7.10.0).

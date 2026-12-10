@@ -276,7 +276,8 @@ func (e *Engine) agentTar() (*bytes.Buffer, error) {
 // binary as its entrypoint, its stdin attached, started, and the job written on its stdin. A
 // container that cannot be started is removed.
 func (e *Engine) Start(ctx context.Context, spec engine.Spec, stdin io.Reader) (string, error) {
-	e.resolved.Do(func() { e.Binds = e.resolve(ctx, e.Binds) })
+	// once for good: a cancelled job must not leave the binds unresolved
+	e.resolved.Do(func() { e.Binds = e.resolve(context.WithoutCancel(ctx), e.Binds) })
 	if err := e.pull(ctx, spec.Image, spec.Auth); err != nil {
 		return "", err
 	}
@@ -287,7 +288,8 @@ func (e *Engine) Start(ctx context.Context, spec engine.Spec, stdin io.Reader) (
 	var created struct {
 		ID string `json:"Id"`
 	}
-	err = e.callJSON(ctx, http.MethodPost, "/containers/create", map[string]any{
+	// not cancelled: a container created must be known, so it can be removed
+	err = e.callJSON(context.WithoutCancel(ctx), http.MethodPost, "/containers/create", map[string]any{
 		"Image": spec.Image, "Entrypoint": []string{AgentPath}, "Cmd": []string{"job"}, "Env": e.env,
 		"Labels":    map[string]string{LabelJob: strconv.FormatInt(spec.JobID, 10), LabelRunner: e.runner},
 		"OpenStdin": true, "StdinOnce": true, "AttachStdin": true, "Tty": false,

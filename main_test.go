@@ -337,8 +337,13 @@ func TestNewEngine(t *testing.T) {
 	t.Setenv("RTE_JOB_AFFINITY", `{"podAntiAffinity":{}}`)
 	t.Setenv("RTE_JOB_PRIORITY_CLASS_NAME", "batch")
 	t.Setenv("RTE_JOB_RESOURCES", `{"limits":{"memory":"1Gi"}}`)
+	t.Setenv("RTE_JOB_ATTACH_RETRY_SECONDS", "300")
+	t.Setenv("RTE_JOB_ATTACH_BACKOFF_SECONDS", "5")
 	var placed kubernetes.Config
 	placeJobs(&placed)
+	if placed.AttachRetry != 5*time.Minute || placed.AttachBackoffMax != 5*time.Second {
+		t.Errorf("the attach tried again %s, %s apart at most", placed.AttachRetry, placed.AttachBackoffMax)
+	}
 	if raw, _ := json.Marshal([]any{placed.NodeSelector, placed.Tolerations, placed.Affinity, placed.PriorityClassName, placed.Resources}); string(raw) !=
 		`[{"pool":"jobs"},[{"key":"jobs","operator":"Exists"}],{"podAntiAffinity":{}},"batch",{"limits":{"memory":"1Gi"}}]` {
 		t.Errorf("the jobs' pods placed by %s", raw)

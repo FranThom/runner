@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // clear unsets every setting for a test.
@@ -18,7 +19,8 @@ func clear(t *testing.T) {
 	for _, k := range []string{"RTE_SPOOL_PATH", "RTE_CACHE_PATH", "ANSIBLE_PATH", "INVENTORY_PATH", "REPO_PATH", "RTE_MODE", "PORT", "LISTEN_HOST",
 		"RTE_NAME", "RTE_TOKEN", "RTE_JOIN_TOKEN", "RTE_URL", "CONTROLLER_URL", "APP_URL", "CONTROLLER_TLS_VERIFY", "APP_TLS_VERIFY",
 		"HTTPS", "HTTPS_CERT", "HTTPS_KEY", "METRICS_TOKEN", "RTE_MAX_JOBS", "RTE_CACHE_MB", "RTE_FILES", "RTE_DRAIN_SECONDS", "RTE_ENGINE", "RTE_JOB_MOUNTS", "RTE_IMAGES_ALLOWED",
-		"RTE_JOB_NODE_SELECTOR", "RTE_JOB_TOLERATIONS", "RTE_JOB_AFFINITY", "RTE_JOB_PRIORITY_CLASS_NAME", "RTE_JOB_RESOURCES"} {
+		"RTE_JOB_NODE_SELECTOR", "RTE_JOB_TOLERATIONS", "RTE_JOB_AFFINITY", "RTE_JOB_PRIORITY_CLASS_NAME", "RTE_JOB_RESOURCES",
+		"RTE_JOB_ATTACH_RETRY_SECONDS", "RTE_JOB_ATTACH_BACKOFF_SECONDS"} {
 		t.Setenv(k, "")
 	}
 }
@@ -353,6 +355,27 @@ func TestJobScheduling(t *testing.T) {
 	if sel != nil || tol != nil || aff != nil || res != nil || JobPriorityClassName() != "" || errors.Join(errSel, errTol, errAff, errRes) != nil {
 		t.Errorf("none: %v %v %v %v %v", sel, tol, aff, res, errors.Join(errSel, errTol, errAff, errRes))
 	}
+	// the attach of a job's pod tried again 2 minutes, 2 seconds apart at most, by default
+	if retry, err := JobAttachRetry(); retry != 2*time.Minute || err != nil {
+		t.Errorf("attach by default: %s %v", retry, err)
+	}
+	if backoff, err := JobAttachBackoffMax(); backoff != 2*time.Second || err != nil {
+		t.Errorf("backoff by default: %s %v", backoff, err)
+	}
+	t.Setenv("RTE_JOB_ATTACH_RETRY_SECONDS", " 300 ")
+	t.Setenv("RTE_JOB_ATTACH_BACKOFF_SECONDS", "5")
+	if retry, err := JobAttachRetry(); retry != 5*time.Minute || err != nil {
+		t.Errorf("attach set: %s %v", retry, err)
+	}
+	if backoff, err := JobAttachBackoffMax(); backoff != 5*time.Second || err != nil {
+		t.Errorf("backoff set: %s %v", backoff, err)
+	}
+	// 0: a single try
+	t.Setenv("RTE_JOB_ATTACH_RETRY_SECONDS", "0")
+	if retry, err := JobAttachRetry(); retry != 0 || err != nil {
+		t.Errorf("no retry: %s %v", retry, err)
+	}
+	t.Setenv("RTE_JOB_ATTACH_RETRY_SECONDS", "")
 	t.Setenv("RTE_JOB_NODE_SELECTOR", ` {"pool":"jobs"} `)
 	t.Setenv("RTE_JOB_TOLERATIONS", `[{"key":"jobs","operator":"Exists","effect":"NoSchedule"}]`)
 	t.Setenv("RTE_JOB_AFFINITY", `{"podAntiAffinity":{}}`)
@@ -384,11 +407,13 @@ func TestJobScheduling(t *testing.T) {
 	for _, c := range []struct{ name, bad string }{{"RTE_JOB_NODE_SELECTOR", `{"pool":1}`}, {"RTE_JOB_TOLERATIONS", `{"key":"jobs"}`},
 		{"RTE_JOB_AFFINITY", `[]`}, {"RTE_JOB_RESOURCES", `{"requests":`}, {"RTE_JOB_RESOURCES", `{"cpu":"1"}`}, {"RTE_JOB_RESOURCES", `{"requests":"x"}`},
 		{"RTE_JOB_RESOURCES", `{"request":{"cpu":"1"}}`}, {"RTE_JOB_RESOURCES", `{"limits":{"memory":"2 GB"}}`},
-		{"RTE_JOB_RESOURCES", `{"limits":{"cpu":"lots"}}`}, {"RTE_JOB_RESOURCES", `{"limits":{"cpu":true}}`}} {
+		{"RTE_JOB_RESOURCES", `{"limits":{"cpu":"lots"}}`}, {"RTE_JOB_RESOURCES", `{"limits":{"cpu":true}}`},
+		{"RTE_JOB_ATTACH_RETRY_SECONDS", "-1"}, {"RTE_JOB_ATTACH_RETRY_SECONDS", "3601"}, {"RTE_JOB_ATTACH_RETRY_SECONDS", "2m"},
+		{"RTE_JOB_ATTACH_BACKOFF_SECONDS", "0"}, {"RTE_JOB_ATTACH_BACKOFF_SECONDS", "61"}} {
 		was := os.Getenv(c.name)
 		t.Setenv(c.name, c.bad)
 		t.Setenv("RTE_ENGINE", "kubernetes")
-		if p := Problems(); len(p) != 1 || !strings.HasPrefix(p[0], c.name+" is not ") {
+		if p := Problems(); len(p) != 1 || !strings.HasPrefix(p[0], c.name) || !strings.Contains(p[0], " is not ") {
 			t.Errorf("%s=%s: %v", c.name, c.bad, p)
 		}
 		// read on kubernetes only
@@ -397,6 +422,10 @@ func TestJobScheduling(t *testing.T) {
 			t.Errorf("docker, %s=%s: %v", c.name, c.bad, p)
 		}
 		t.Setenv(c.name, was)
+	}
+	t.Setenv("RTE_JOB_ATTACH_RETRY_SECONDS", "2m")
+	if _, err := JobAttachRetry(); err == nil || err.Error() != `RTE_JOB_ATTACH_RETRY_SECONDS="2m" is not a whole number from 0 to 3600` {
+		t.Errorf("a retry that is no number: %v", err)
 	}
 }
 

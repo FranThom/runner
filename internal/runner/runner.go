@@ -65,9 +65,11 @@ const (
 type job struct {
 	spool   *socket.Spool
 	running bool
-	// abort tells it was cancelled ; container is its container once started.
+	// abort tells it was cancelled ; container is its container once started ; stopStart ends
+	// its container's start while it runs.
 	abort     bool
 	container string
+	stopStart context.CancelFunc
 	// paused tells its pause is wanted: its playbook held before its next task ; by is who asked
 	// the pause or, once it is let go on, who resumed it. ctl orders what goes to its container.
 	paused bool
@@ -732,6 +734,10 @@ func (r *Runner) run(j *job, h jobstream.Header, paths, given map[string]any, tr
 	fail := func(message string) {
 		r.emit(j, h.ID, socket.Item{"kind": "end", "order": h.LastOrder + 1, "stream": "stderr", "status": "failed", "message": message, "artifacts": map[string]any{}})
 	}
+	aborted := func() {
+		r.emit(j, h.ID, socket.Item{"kind": "end", "order": h.LastOrder + 1, "stream": "stderr", "status": "aborted",
+			"message": "Playbook was aborted by the operator", "artifacts": map[string]any{}})
+	}
 	if eng == nil {
 		fail("[ERROR]: this runner has no container engine to run the job in: set RTE_ENGINE")
 		return
@@ -784,17 +790,40 @@ func (r *Runner) run(j *job, h jobstream.Header, paths, given map[string]any, tr
 
 	// step 2 : the container, the job on its stdin
 	ctx := context.Background()
+	// a cancel ends a start that waits (a pod pending, an attach tried again), not after it
+	startCtx, stopStart := context.WithCancel(ctx)
+	r.mu.Lock()
+	abort := j.abort
+	if !abort {
+		j.stopStart = stopStart
+	}
+	r.mu.Unlock()
+	if abort {
+		// cancelled while its folders were gathered: no container at all
+		stopStart()
+		aborted()
+		return
+	}
 	in, out := io.Pipe()
 	go func() { out.CloseWithError(jobstream.WriteJob(out, h, folders)) }()
-	id, err := eng.Start(ctx, box, in)
+	id, err := eng.Start(startCtx, box, in)
 	in.Close()
+	r.mu.Lock()
+	j.stopStart = nil
+	abort = j.abort
+	r.mu.Unlock()
+	stopStart()
 	if err != nil {
+		if abort {
+			aborted()
+			return
+		}
 		fail("[ERROR]: the job's container could not start: " + err.Error())
 		return
 	}
 	r.mu.Lock()
 	j.container = id
-	abort := j.abort
+	abort = j.abort
 	// a pause that came while its container started
 	if j.paused {
 		r.sendPause(j, h.ID)
@@ -1058,8 +1087,9 @@ func inventoryRoots(paths map[string]any) ([]ansible.Root, error) {
 	return roots, nil
 }
 
-// onCancel stops a job: its playbook's process group signalled at once ; a job not handed over
-// yet remembered a minute, a job ended left as it is. The caller holds the lock.
+// onCancel stops a job: its playbook's process group signalled at once, or its container's start
+// ended while it waits ; a job not handed over yet remembered a minute, a job ended left as it
+// is. The caller holds the lock.
 //
 // Args:
 //
@@ -1087,6 +1117,9 @@ func (r *Runner) onCancel(msg socket.Message) {
 		return
 	}
 	j.abort = true
+	if j.stopStart != nil {
+		j.stopStart()
+	}
 	if cid, eng := j.container, r.engine; cid != "" && eng != nil {
 		go func() {
 			if err := eng.Stop(context.Background(), cid); err != nil {
